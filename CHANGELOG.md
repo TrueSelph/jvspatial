@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Enforce PostgreSQL policy on cached read paths, isolate nested records, invalidate transaction caches on completion, respect entity types on batch reads, and preserve expiry across cache layers. Default contexts honor cache configuration and Redis diagnostics redact connection credentials.
+- Make OAuth refresh-token consumption single-winner across workers and preserve the rotation boundary after an interrupted request.
+- Write PostgreSQL JSONB and configured vector columns atomically, protect managed schemas during index cleanup, and apply complete DynamoDB residual predicates to counts.
+- Make JSON conditional insertions atomic across workers, retain locks across concurrent lookups, protect live temporary files during cleanup, and avoid serializing established root reads.
+- Enforce the configured upload size while reading, return missing-file status before streaming, honor explicit S3 configuration and provide a portable latest-version identifier.
+- Unify scheduler registration, isolate each service's timers, and make the compatibility middleware serve FastAPI requests.
+- Preserve top-level record IDs in entity query filters and bind creation to the explicit graph context. Unify database exception handling and repair the public traversal exception imports.
+- Refresh graph viewer dependencies and add CI coverage for the UI lockfile.
+
+### Documentation
+
+- Refresh the JSON graph quick start, walker, storage and caching guides. Clarify PostgreSQL tenant scope, supported transactions and application-level permissions. Correct stale imports and local reference links.
+
 ## [0.2.10] - 2026-11-13
 
 ### Added

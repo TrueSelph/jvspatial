@@ -67,30 +67,7 @@ if __name__ == "__main__":
 The jvspatial authentication system is built around several key concepts:
 
 ### 1. Users
-Users are the primary actors in the system, stored in a separate `user` collection for security isolation:
-
-```python
-from jvspatial.api.auth import User
-
-# Users have spatial-aware permissions
-class User(Object):
-    email: str
-    password_hash: str  # BCrypt hashed
-
-    # User status
-    is_active: bool = True
-    is_verified: bool = False
-    is_admin: bool = False
-
-    # Spatial permissions
-    allowed_regions: List[str] = []  # Region IDs user can access
-    allowed_node_types: List[str] = []  # Node types user can interact with
-    max_traversal_depth: int = 10  # Graph traversal limit
-
-    # RBAC
-    roles: List[str] = ["user"]
-    permissions: List[str] = []
-```
+The built-in `User` is an `Object` on the prime database. It records an email address, password hash, active state, roles and direct permissions. Hosts define domain-specific region and graph-access rules.
 
 ### 2. Sessions
 JWT-based sessions provide secure, stateless authentication:
@@ -246,47 +223,20 @@ async def register_user(request: UserRegistrationRequest):
     pass
 ```
 
-### User Authentication
+### User authentication
+
+Use the built-in login endpoint, or call the configured service from application code.
 
 ```python
-from jvspatial.api.auth import authenticate_user
+from jvspatial.api import get_auth_service
+from jvspatial.api.auth.models import UserLogin
 
-# Authenticate with email and password
-user = await authenticate_user("alice@example.com", "password123")
-
-# Check user permissions
-if user.has_permission("read_spatial_data"):
-    # User can read spatial data
-    pass
-
-if user.has_role("admin"):
-    # User is an admin
-    pass
+tokens = await get_auth_service().login_user(UserLogin(email=email, password=password))
 ```
 
-### Spatial User Permissions
+### Spatial user permissions
 
-Users can be restricted to specific spatial regions and node types:
-
-```python
-# Create user with spatial restrictions
-user = await User.create(
-    email="regional_analyst@example.com",
-    password_hash=User.hash_password("password"),
-    allowed_regions=["us-west", "us-east"],  # Only these regions
-    allowed_node_types=["City", "Highway"],  # Only these node types
-    max_traversal_depth=5  # Limited graph traversal
-)
-
-# Check spatial permissions
-if user.can_access_region("us-west"):
-    # User can access US West region
-    pass
-
-if user.can_access_node_type("City"):
-    # User can interact with City nodes
-    pass
-```
+Role and permission checks can guard a route. Within the route, the application must enforce which records, fields and relationships the current user may access.
 
 ## JWT Authentication
 
@@ -488,112 +438,13 @@ response = requests.get("http://localhost:8000/api/data", headers=headers)
 
 ## Role-Based Access Control
 
-### Default Roles
+### Roles and permissions
 
-The system includes standard roles:
-
-- `user` - Basic authenticated user
-- `admin` - System administrator
-- `superuser` - Full system access
-
-### Custom Roles and Permissions
-
-```python
-# Create user with custom roles and permissions
-user = await User.create(
-    email="spatial_analyst@example.com",
-    roles=["analyst", "data_viewer"],
-    permissions=[
-        "read_spatial_data",
-        "write_spatial_data",
-        "export_reports",
-        "access_analytics"
-    ]
-)
-
-# Check permissions
-if user.has_permission("read_spatial_data"):
-    # Allow spatial data access
-    pass
-
-if user.has_role("analyst"):
-    # Allow analyst features
-    pass
-```
-
-### Permission Inheritance
-
-```python
-# Admin users automatically have all permissions
-admin_user = await User.create(
-    email="admin@example.com",
-    is_admin=True,
-    roles=["admin"]  # Admin role also grants all permissions
-)
-
-# Check: admin_user.has_permission("any_permission") returns True
-```
+The default role mapping grants `admin` the wildcard permission. The `user` role has no implicit permissions. Hosts can configure the mapping and grant direct permissions to individual users. An endpoint with `roles=[...]` accepts any of the listed roles. With `permissions=[...]`, the caller needs all listed permissions or the wildcard.
 
 ## Spatial Permissions
 
-### Region-Based Access
-
-```python
-# Restrict user to specific spatial regions
-user.allowed_regions = ["north_america", "europe"]
-
-# In spatial queries, check region access
-@endpoint("/spatial/query", auth=True, permissions=["read_spatial_data"])
-class SpatialQuery(Walker):
-    region: str = EndpointField(description="Target region")
-
-    @on_visit(Node)
-    async def process(self, here: Node):
-        current_user = get_current_user(self.request)
-
-        if not current_user.can_access_region(self.region):
-            raise HTTPException(403, "Access denied to this region")
-
-        # Process spatial query...
-```
-
-### Node Type Restrictions
-
-```python
-# Restrict user to specific node types
-user.allowed_node_types = ["City", "Highway", "POI"]
-
-# Validate node type access in walkers
-@endpoint("/nodes/process", auth=True)
-class ProcessNodes(Walker):
-    @on_visit(Node)
-    async def process(self, here: Node):
-        current_user = get_current_user(self.request)
-        node_type = here.__class__.__name__
-
-        if not current_user.can_access_node_type(node_type):
-            return  # Skip this node
-
-        # Process allowed node types...
-```
-
-### Traversal Depth Limits
-
-```python
-# Limit graph traversal depth for users
-@endpoint("/graph/traverse", auth=True)
-class GraphTraversal(Walker):
-    max_depth: int = EndpointField(default=5)
-
-    @on_visit(Node)
-    async def traverse(self, here: Node):
-        current_user = get_current_user(self.request)
-
-        # Enforce user's traversal limit
-        actual_max = min(self.max_depth, current_user.max_traversal_depth)
-
-        # Use actual_max for traversal...
-```
+Store application-specific grants in your own model. Resolve the authenticated user's current region, node and field grants before constructing a query or expanding a traversal. The built-in user model supplies identity, roles and permissions.
 
 ## Endpoint Protection
 
@@ -697,19 +548,9 @@ Requires a Server with auth enabled. Raises `RuntimeError` if no server or auth 
 
 ## Middleware Integration
 
-### Adding Authentication Middleware
+### Enabling authentication
 
-```python
-from jvspatial.api.auth import AuthenticationMiddleware
-
-# Add to server (recommended)
-server = create_server(title="My API")
-server.app.add_middleware(AuthenticationMiddleware)
-
-# Or add to FastAPI app directly
-app = FastAPI()
-app.add_middleware(AuthenticationMiddleware)
-```
+Configure `Server(auth={"auth_enabled": True, "jwt_secret": secret})` and declare protected endpoints with `@endpoint(..., auth=True)`. The server installs and configures its authentication middleware.
 
 ### Middleware Features
 
@@ -902,19 +743,9 @@ user = await auth_service.validate_token(token)
 
 For endpoints: use `user_id` or `current_user` parameters—injected from `request.state.user` when `auth=True`.
 
-### Exceptions
+### Errors
 
-```python
-from jvspatial.api.auth import (
-    AuthenticationError,    # Base authentication error
-    AuthorizationError,     # Permission/role error
-    RateLimitError,        # Rate limit exceeded
-    InvalidCredentialsError, # Bad email/password
-    UserNotFoundError,      # User doesn't exist
-    SessionExpiredError,    # Token expired
-    APIKeyInvalidError      # Invalid API key
-)
-```
+Built-in HTTP routes report failures through FastAPI responses. See [error handling](error-handling.md) for the exception hierarchy.
 
 ## Adding Authentication
 

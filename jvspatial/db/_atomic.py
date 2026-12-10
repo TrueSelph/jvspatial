@@ -28,7 +28,7 @@ import logging
 import os
 import secrets
 from pathlib import Path
-from typing import Iterable, Union
+from typing import Iterable, Iterator, Union
 
 from jvspatial.runtime.serverless import is_serverless_mode
 
@@ -40,18 +40,29 @@ logger = logging.getLogger(__name__)
 TMP_SUFFIX = ".jvtmp"
 
 
-def _make_temp_path(target: Path) -> Path:
-    """Construct a per-write temp path adjacent to ``target``.
-
-    Adjacency matters: ``os.replace`` is only guaranteed atomic when source
-    and destination live on the same filesystem. Putting the temp file in
-    the same directory as the destination guarantees that.
-    """
-    # ``secrets.token_hex(6)`` keeps the suffix short (12 hex chars) while
-    # making collisions between concurrent writers astronomically unlikely.
-    return target.with_name(
-        f"{target.name}.{os.getpid()}.{secrets.token_hex(6)}{TMP_SUFFIX}"
-    )
+@contextlib.contextmanager
+def _directory_lock(directory: Path, *, sweeping: bool = False) -> Iterator[bool]:
+    """Coordinate writers and sweepers where advisory directory locks work."""
+    try:
+        import fcntl
+    except ImportError:
+        yield False
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        yield False
+        return
+    try:
+        mode = fcntl.LOCK_EX | fcntl.LOCK_NB if sweeping else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, mode)
+        except OSError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -88,7 +99,7 @@ def atomic_write_bytes(
     contents (or doesn't exist, if it didn't before). Never a partial write.
 
     The implementation:
-        1. Writes payload to ``target.<pid>.<rand>.jvtmp`` in the same dir.
+        1. Writes payload to ``target.<pid>.<lock mode>.<rand>.jvtmp`` in the same dir.
         2. Flushes the file's user-space buffers and ``fsync``s the file.
         3. ``os.replace`` is the atomic publish step.
         4. Optionally ``fsync``s the parent directory so the rename
@@ -101,40 +112,48 @@ def atomic_write_bytes(
             rename. Skipped automatically in serverless mode where the
             writable FS is tmpfs and the syscall is wasted work.
     """
-    target_path = Path(target)
-    parent = target_path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = _make_temp_path(target_path)
+    _publish_bytes(Path(target), data, replace=True, fsync_dir=fsync_dir)
 
-    try:
-        # Open with explicit fd so we can fsync before close.
-        fd = os.open(
-            str(tmp_path),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o644,
+
+def atomic_create_bytes(target: Path, data: bytes) -> bool:
+    """Publish fully flushed bytes only if absent, including across processes."""
+    return _publish_bytes(target, data, replace=False, fsync_dir=True)
+
+
+def _publish_bytes(
+    target: Path, data: bytes, *, replace: bool, fsync_dir: bool
+) -> bool:
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with _directory_lock(parent) as guarded:
+        marker = "locked" if guarded else "unmanaged"
+        tmp = target.with_name(
+            f"{target.name}.{os.getpid()}.{marker}.{secrets.token_hex(6)}{TMP_SUFFIX}"
         )
+        # Enter cleanup only after exclusive creation succeeds: a colliding
+        # random name belongs to another writer.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        owns_temp = True
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-        except Exception:
-            # Make best effort to remove the temp file before re-raising.
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-            raise
-
-        # Atomic publish.
-        os.replace(str(tmp_path), str(target_path))
-
+            if replace:
+                os.replace(tmp, target)
+                owns_temp = False
+            else:
+                try:
+                    os.link(tmp, target)
+                except FileExistsError:
+                    return False
+        finally:
+            if owns_temp:
+                with contextlib.suppress(FileNotFoundError):
+                    tmp.unlink()
         if fsync_dir and not is_serverless_mode():
             _fsync_directory(parent)
-    except Exception:
-        # ``os.replace`` failed (extremely rare) -- remove the leftover tmp.
-        if tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-        raise
+        return True
 
 
 def atomic_write_text(
@@ -169,32 +188,28 @@ def cleanup_orphan_tmp_files(roots: Iterable[Union[str, Path]]) -> int:
     if is_serverless_mode():
         return 0
 
-    current_pid = os.getpid()
     removed = 0
     for root in roots:
-        root_path = Path(root)
-        if not root_path.exists() or not root_path.is_dir():
-            continue
-        for orphan in root_path.rglob(f"*{TMP_SUFFIX}"):
-            # Tmp filenames embed the writer's pid (see ``_make_temp_path``)
-            # so the sweep can distinguish in-flight writes (current process)
-            # from orphans left by a previously-crashed process. Never reap
-            # a file owned by the current pid — it's either mid-write right
-            # now (deleting it races ``os.replace`` and corrupts the write)
-            # or will get reaped on the next process startup. Filename shape:
-            # ``<stem>.<pid>.<hex>.jvtmp``.
-            parts = orphan.name.rsplit(".", 3)
-            if len(parts) == 4 and parts[1].isdigit() and int(parts[1]) == current_pid:
+        for orphan in Path(root).rglob(f"*.locked.*{TMP_SUFFIX}"):
+            parts = orphan.name.rsplit(".", 4)
+            if (
+                len(parts) != 5
+                or not parts[1].isdigit()
+                or parts[2] != "locked"
+                or len(parts[3]) != 12
+                or any(c not in "0123456789abcdef" for c in parts[3])
+            ):
                 continue
-            try:
-                orphan.unlink()
-                removed += 1
-                logger.info("Reaped orphan temp file: %s", orphan)
-            except OSError as exc:
-                # Another process may have cleaned it up between rglob and
-                # unlink, or we might lack permission. Either way, log and
-                # continue so the sweep doesn't abort the whole startup.
-                logger.debug("Could not reap orphan %s: %s", orphan, exc)
+            # A writer holds a shared lock before creating a recognized name
+            # until after publication. An exclusive lock proves no such writer
+            # remains, even if the PID is reused or belongs to another host.
+            with _directory_lock(orphan.parent, sweeping=True) as exclusive:
+                if exclusive:
+                    try:
+                        orphan.unlink()
+                        removed += 1
+                    except OSError as exc:
+                        logger.debug("Could not reap orphan %s: %s", orphan, exc)
     return removed
 
 
@@ -202,5 +217,6 @@ __all__ = [
     "TMP_SUFFIX",
     "atomic_write_bytes",
     "atomic_write_text",
+    "atomic_create_bytes",
     "cleanup_orphan_tmp_files",
 ]

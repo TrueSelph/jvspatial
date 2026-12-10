@@ -154,18 +154,17 @@ def create_storage(provider: str = "local", **kwargs: Any) -> FileStorageInterfa
         # S3 storage
         storage = create_storage("s3", bucket_name="my-bucket")
     """
+    validator = None
+    if "max_size_mb" in kwargs or "allowed_mime_types" in kwargs:
+        validator = FileValidator(
+            max_size_mb=kwargs.get("max_size_mb"),
+            allowed_mime_types=kwargs.get("allowed_mime_types"),
+        )
+
     if provider == "local":
         root_dir = kwargs.get("root_dir", ".files")
         base_url = kwargs.get("base_url")
         create_root = kwargs.get("create_root", True)
-
-        # Create validator if custom settings provided
-        validator = None
-        if "max_size_mb" in kwargs or "allowed_mime_types" in kwargs:
-            validator = FileValidator(
-                max_size_mb=kwargs.get("max_size_mb"),
-                allowed_mime_types=kwargs.get("allowed_mime_types"),
-            )
 
         return LocalFileInterface(
             root_dir=root_dir,
@@ -185,6 +184,7 @@ def create_storage(provider: str = "local", **kwargs: Any) -> FileStorageInterfa
             raise ValueError("S3 bucket_name is required")
 
         return S3FileInterface(
+            validator=validator,
             bucket_name=bucket_name,
             region_name=kwargs.get("region_name")
             or env("JVSPATIAL_S3_REGION", default="us-east-1"),

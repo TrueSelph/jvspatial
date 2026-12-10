@@ -4,20 +4,30 @@ This module provides a dedicated service class for handling file storage
 operations, separating concerns from the main Server class.
 """
 
+import io
 import logging
 import mimetypes
 from typing import Any, Dict, Optional
 
+import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from jvspatial.api.constants import APIRoutes, ErrorMessages
-from jvspatial.api.exceptions import (
+from jvspatial.env import env, parse_bool_basic
+from jvspatial.storage.exceptions import (
+    AccessDeniedError,
+)
+from jvspatial.storage.exceptions import FileNotFoundError as MissingStorageFile
+from jvspatial.storage.exceptions import (
+    FileSizeLimitError,
+    InvalidPathError,
     PathTraversalError,
+    StorageError,
     ValidationError,
 )
-from jvspatial.env import env, parse_bool_basic
-from jvspatial.storage.exceptions import StorageError
+from jvspatial.storage.security.validator import FileValidator
 
 _FILES_OPENAPI_TAGS = ["Files"]
 logger = logging.getLogger(__name__)
@@ -27,6 +37,29 @@ def _media_type_for_path(file_path: str) -> str:
     """MIME type from path extension; downstream fetches rely on correct Content-Type."""
     guessed, _enc = mimetypes.guess_type(file_path)
     return guessed or "application/octet-stream"
+
+
+class _OpenedFileResponse(StreamingResponse):
+    """Own the opened provider iterator until ASGI finishes or disconnects."""
+
+    def __init__(self, stream: Any, first: bytes, media_type: str) -> None:
+        self._stream = stream
+
+        async def body():
+            yield first
+            async for chunk in stream:
+                yield chunk
+
+        super().__init__(body(), media_type=media_type)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            close = getattr(self._stream, "aclose", None)
+            if close is not None:
+                with anyio.CancelScope(shield=True):
+                    await close()
 
 
 def _mark_storage_endpoint(
@@ -103,8 +136,22 @@ class FileStorageService:
             HTTPException: On validation or storage errors
         """
         try:
-            # Read file content
-            content = await file.read()
+            limit = getattr(
+                getattr(self.config, "file_storage", None),
+                "file_storage_max_size",
+                FileValidator.DEFAULT_MAX_SIZE_BYTES,
+            )
+            buffer = io.BytesIO()
+            while True:
+                chunk = await file.read(min(64 * 1024, limit - buffer.tell() + 1))
+                if not chunk:
+                    break
+                if buffer.tell() + len(chunk) > limit:
+                    raise HTTPException(
+                        status_code=413, detail="File exceeds configured size limit"
+                    )
+                buffer.write(chunk)
+            content = buffer.getvalue()
 
             # Determine file path
             file_path = f"{path}/{file.filename}" if path else file.filename
@@ -131,11 +178,22 @@ class FileStorageService:
 
             return result
 
-        except (PathTraversalError, ValidationError) as e:
+        except FileSizeLimitError as e:
+            raise HTTPException(status_code=413, detail=str(e)) from e
+        except (PathTraversalError, InvalidPathError, ValidationError) as e:
             raise HTTPException(status_code=400, detail=str(e))
         except StorageError:
             logger.exception("File upload failed")
             raise HTTPException(status_code=500, detail="Internal server error")
+
+    async def _open_file_response(self, file_path: str) -> Response:
+        media_type = _media_type_for_path(file_path)
+        iterator = self.file_interface.serve_file(file_path).__aiter__()
+        try:
+            first = await iterator.__anext__()
+        except StopAsyncIteration:
+            return Response(content=b"", media_type=media_type)
+        return _OpenedFileResponse(iterator, first, media_type)
 
     async def handle_serve(self, file_path: str) -> Response:
         """Handle file serving/download.
@@ -150,10 +208,8 @@ class FileStorageService:
             HTTPException: If file not found or storage error
         """
         try:
-            stream = self.file_interface.serve_file(file_path)
-            media_type = _media_type_for_path(file_path)
-            return StreamingResponse(stream, media_type=media_type)
-        except FileNotFoundError:
+            return await self._open_file_response(file_path)
+        except (FileNotFoundError, MissingStorageFile):
             raise HTTPException(status_code=404, detail=ErrorMessages.FILE_NOT_FOUND)
         except StorageError:
             logger.exception("File serving failed")
@@ -251,11 +307,9 @@ class FileStorageService:
             # Resolve proxy to file path
             file_path, _metadata = await self.proxy_manager.resolve_proxy(code)
 
-            stream = self.file_interface.serve_file(file_path)
-            media_type = _media_type_for_path(file_path)
-            return StreamingResponse(stream, media_type=media_type)
+            return await self._open_file_response(file_path)
 
-        except FileNotFoundError:
+        except (AccessDeniedError, FileNotFoundError, MissingStorageFile):
             raise HTTPException(404, "Proxy not found or expired")
         except StorageError:
             logger.exception("Proxy resolution failed")

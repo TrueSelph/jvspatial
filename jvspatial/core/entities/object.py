@@ -277,7 +277,7 @@ class Object(AttributeMixin, BaseModel):
 
         if result.created:
             entity: Object = obj
-            await context._add_to_cache(entity.id, entity)
+            await context._add_to_cache(entity.id, entity, result.record)
             flush_fn = getattr(entity, "flush", None)
             if (
                 flush_fn is not None
@@ -295,7 +295,7 @@ class Object(AttributeMixin, BaseModel):
             )
         entity = entity_opt
         entity._graph_context = context
-        await context._add_to_cache(entity.id, entity)
+        await context._add_to_cache(entity.id, entity, result.record)
         return entity, False
 
     async def update(
@@ -883,7 +883,7 @@ class Object(AttributeMixin, BaseModel):
             class_names = sorted(cls._collect_class_names())
             class_name_filter = {"$or": [{"entity": name} for name in class_names]}
 
-        top_level_fields = cls._get_top_level_fields()
+        top_level_fields = {"id", *cls._get_top_level_fields()}
         db_query: Dict[str, Any] = {}
 
         for key, value in combined_filters.items():

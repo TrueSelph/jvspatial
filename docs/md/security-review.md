@@ -1,5 +1,12 @@
 # jvspatial — Security Code Review
 
+## 2026-12-10 review remediation
+
+- PostgreSQL reads bypass the entity, request-identity and database record caches. Every lookup reaches the adapter so policy and role changes take effect. See [multi-tenant RLS](multi-tenant-rls.md).
+- OAuth refresh grants must persist a unique successor for the predecessor before returning a token response. Revocation seals the same slot. Tests cover concurrent consumption, interrupted rotation and credentials persisted before the change. See [refresh storage](../../jvspatial/api/auth/oauth/refresh_store.py).
+- Multipart file handlers enforce the configured byte limit during reads. The storage factory applies the same limit to providers. Redis diagnostics omit credentials, paths and query parameters. See [file storage](file-storage-usage.md) and [caching](caching.md).
+- The graph viewer lockfile was refreshed. The dependency workflow now audits the UI dependency tree on UI changes and on the existing weekly schedule, and builds the embedded viewer. See the [security workflow](../../.github/workflows/security.yml).
+
 ## 2026-11-06 transaction ordering primitives
 
 Record locks retain the held connection's RLS/tenant scope, parameterize IDs and

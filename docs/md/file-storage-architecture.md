@@ -1,5 +1,6 @@
-
 # File Storage System Architecture for jvspatial
+
+This document records the storage design, including proposed interfaces. For the implemented providers, routes and configuration, see [file storage usage](file-storage-usage.md).
 
 ## Executive Summary
 
@@ -939,7 +940,9 @@ class FileValidator:
 
     # Blocked MIME types (executables, scripts)
     BLOCKED_MIME_TYPES: Set[str] = {
-        '
+        'application/x-executable',
+    }
+```
 
 ---
 

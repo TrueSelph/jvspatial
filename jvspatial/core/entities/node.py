@@ -885,7 +885,7 @@ class Node(Object):
                 continue
             if node_obj:
                 found.append(node_obj)
-                await context._add_to_cache(node_obj.id, node_obj)
+                await context._add_to_cache(node_obj.id, node_obj, data)
         return found
 
     async def _neighbors_fallback(
@@ -1252,7 +1252,7 @@ class Node(Object):
             for found_edge in edges:
                 db = context.database
                 await db.delete("edge", found_edge.id)
-                await context._cache.delete(found_edge.id)
+                await context._evict_from_cache(found_edge.id)
 
             return len(edges) > 0
         except Exception:
@@ -1536,7 +1536,7 @@ class Node(Object):
         for edge in incoming_edges:
             try:
                 await context.database.delete("edge", edge.id)
-                await context._cache.delete(edge.id)
+                await context._evict_from_cache(edge.id)
             except Exception:
                 logger.exception("Failed to delete incoming edge during node deletion")
                 raise
@@ -1545,7 +1545,7 @@ class Node(Object):
         for edge in outgoing_edges:
             try:
                 await context.database.delete("edge", edge.id)
-                await context._cache.delete(edge.id)
+                await context._evict_from_cache(edge.id)
             except Exception:
                 logger.exception("Failed to delete outgoing edge during node deletion")
                 raise

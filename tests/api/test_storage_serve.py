@@ -273,3 +273,68 @@ async def test_delete_files_requires_auth_when_get_is_public(monkeypatch):
         assert r_del.json().get("error_code") == "authentication_required"
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+def test_mounted_storage_enforces_byte_limit_and_stream_status(tmp_path):
+    server = Server(
+        db_type="json",
+        db_path=str(tmp_path / "db"),
+        file_storage=dict(
+            file_storage_enabled=True,
+            file_storage_root=str(tmp_path / "vault"),
+            file_storage_max_size=4,
+        ),
+        proxy=dict(proxy_enabled=True),
+    )
+    set_current_server(server)
+    assert server._file_interface.validator.max_size_bytes == 4
+    with TestClient(server.get_app()) as client:
+        response = client.post(
+            APIRoutes.FILES_UPLOAD, files={"file": ("ok.txt", b"four", "text/plain")}
+        )
+        assert response.status_code == 200
+        assert client.get(f"{APIRoutes.FILES_ROOT}/ok.txt").content == b"four"
+        assert (
+            client.post(
+                APIRoutes.FILES_UPLOAD,
+                files={"file": ("over.txt", b"extra", "text/plain")},
+            ).status_code
+            == 413
+        )
+        assert client.get(f"{APIRoutes.FILES_ROOT}/over.txt").status_code == 404
+        assert client.get(f"{APIRoutes.PROXY_PREFIX}/unassigned").status_code == 404
+        (tmp_path / "vault" / "empty.txt").touch()
+        empty = client.get(f"{APIRoutes.FILES_ROOT}/empty.txt")
+        assert empty.status_code == 200 and empty.content == b""
+
+
+def test_server_s3_settings_reach_sdk_client(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from jvspatial.storage.interfaces import s3
+
+    pytest.importorskip("boto3")
+    sdk = MagicMock()
+    monkeypatch.setattr(s3, "boto3", sdk)
+    server = Server(
+        db_type="json",
+        db_path=str(tmp_path / "db"),
+        file_storage=dict(
+            file_storage_enabled=True,
+            file_storage_provider="s3",
+            s3_bucket_name="sample",
+            s3_region="eu-west-1",
+            s3_access_key="stub-id",
+            s3_secret_key="stub-value",
+            s3_endpoint_url="http://localhost:9000",
+            file_storage_max_size=20,
+        ),
+    )
+    assert server._file_interface.validator.max_size_bytes == 20
+    kwargs = sdk.client.call_args.kwargs
+    assert (
+        kwargs["region_name"],
+        kwargs["aws_access_key_id"],
+        kwargs["aws_secret_access_key"],
+    ) == ("eu-west-1", "stub-id", "stub-value")
+    assert kwargs["endpoint_url"] == "http://localhost:9000"

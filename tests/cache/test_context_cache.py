@@ -350,3 +350,93 @@ async def test_cache_statistics_accuracy(tmp_path):
     # Verify hit rate calculation (1 hit / 3 total = 33%)
     assert abs(stats["hit_rate"] - 0.3333) < 0.01
     assert stats["total_requests"] == 3
+
+
+async def test_typed_batch_agrees_with_single_reads(tmp_path):
+    class CacheSibling(Node):
+        pass
+
+    ctx = GraphContext(JsonDB(str(tmp_path)))
+    left = await ctx.save(CacheTestNode(id="n.CacheTestNode.sample"))
+    right = await ctx.save(CacheSibling(id="n.CacheSibling.other"))
+    for _ in range(2):
+        assert await ctx.get(CacheTestNode, right.id) is None
+        result = await ctx.get_batch(CacheTestNode, [left.id, right.id])
+        assert [item.id for item in result] == [left.id]
+        await ctx.clear_cache()
+
+
+def test_default_context_honors_zero_cache_size(monkeypatch):
+    monkeypatch.setenv("JVSPATIAL_CACHE_SIZE", "0")
+    monkeypatch.delenv("JVSPATIAL_REDIS_URL", raising=False)
+    assert GraphContext().get_cache_stats()["max_size"] == 0
+
+
+async def test_policy_backed_reads_always_consult_storage(tmp_path):
+    from unittest.mock import AsyncMock, patch
+
+    from jvspatial.core.context import (
+        begin_request_identity_map,
+        end_request_identity_map,
+    )
+    from jvspatial.db._cache import CachingDatabase
+
+    class PolicyStore(JsonDB):
+        requires_policy_reads = True
+
+    store = PolicyStore(str(tmp_path))
+    wrapped = CachingDatabase(store)
+    ctx = GraphContext(wrapped)
+    token = begin_request_identity_map()
+    try:
+        entity = await ctx.save(CacheTestNode(id="n.CacheTestNode.sample"))
+        with patch.object(store, "get", AsyncMock(wraps=store.get)) as get:
+            assert (await ctx.get(CacheTestNode, entity.id)).id == entity.id
+            assert (await ctx.get(CacheTestNode, entity.id)).id == entity.id
+            assert get.await_count == 2
+    finally:
+        end_request_identity_map(token)
+
+
+async def test_shared_entity_cache_uses_store_scoped_records(tmp_path):
+    import json
+    from unittest.mock import AsyncMock, patch
+
+    class JsonRecordCache(MemoryCache):
+        stores_entity_records = True
+
+        async def set(self, key, value, ttl=None):
+            await super().set(key, json.loads(json.dumps(value)), ttl)
+
+    cache = JsonRecordCache()
+    writer = GraphContext(JsonDB(str(tmp_path / "one")), cache_backend=cache)
+    reader = GraphContext(JsonDB(str(tmp_path / "one")), cache_backend=cache)
+    other = GraphContext(JsonDB(str(tmp_path / "two")), cache_backend=cache)
+    node = await writer.save(CacheTestNode(id="n.CacheTestNode.shared", test_value=8))
+    with patch.object(reader.database, "get", AsyncMock()) as get:
+        restored = await reader.get(CacheTestNode, node.id)
+        assert isinstance(restored, CacheTestNode)
+        assert restored.test_value == 8
+        assert restored._graph_context is reader
+        get.assert_not_awaited()
+    assert await other.get(CacheTestNode, node.id) is None
+
+
+def test_relative_file_stores_in_different_directories_use_separate_namespaces(
+    tmp_path, monkeypatch
+):
+    from jvspatial.db.sqlite import SQLiteDB
+
+    class RecordCache(MemoryCache):
+        stores_entity_records = True
+
+    keys = []
+    for name in ("worker-one", "worker-two"):
+        directory = tmp_path / name
+        directory.mkdir()
+        monkeypatch.chdir(directory)
+        for store in (JsonDB("data"), SQLiteDB("data.sqlite")):
+            keys.append(
+                GraphContext(store, RecordCache())._entity_cache_key("n.Node.same")
+            )
+    assert len(set(keys)) == 4

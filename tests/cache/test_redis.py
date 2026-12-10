@@ -1,9 +1,12 @@
 """Test suite for Redis cache backend."""
 
 import asyncio
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+REDIS_TEST_URL = os.getenv("JVSPATIAL_REDIS_TEST_URL", "redis://localhost:6379")
 
 # Check if redis is available
 try:
@@ -19,8 +22,11 @@ redis_server_available = False
 if redis_available:
 
     async def check_redis_server():
-        cache = RedisCache(redis_url="redis://localhost:6379")
-        return await cache.ping()
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
+        try:
+            return await cache.ping()
+        finally:
+            await cache.close()
 
     try:
         # Try to check if Redis server is running
@@ -41,9 +47,9 @@ class TestRedisCache:
 
     async def test_redis_cache_initialization(self):
         """Test Redis cache initialization."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
         assert cache is not None
-        assert cache.redis_url == "redis://localhost:6379"
+        assert cache.redis_url == REDIS_TEST_URL
 
     async def test_redis_cache_default_config(self):
         """Test Redis cache with default configuration."""
@@ -53,7 +59,7 @@ class TestRedisCache:
     @pytest.mark.asyncio
     async def test_redis_cache_operations(self):
         """Test Redis cache operations."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Test basic operations with Redis server
         await cache.set("key1", "value1")
@@ -74,7 +80,7 @@ class TestRedisCache:
     @pytest.mark.asyncio
     async def test_redis_cache_ttl(self):
         """Test Redis cache TTL functionality."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Test set with TTL
         await cache.set("key1", "value1", ttl=3600)
@@ -88,7 +94,7 @@ class TestRedisCache:
     @pytest.mark.asyncio
     async def test_redis_cache_pattern_invalidation(self):
         """Test Redis cache pattern invalidation."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Set multiple keys with pattern
         await cache.set("user:1:profile", "data1")
@@ -108,7 +114,7 @@ class TestRedisCache:
 
     async def test_redis_cache_stats(self):
         """Test Redis cache statistics."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
         stats = cache.get_stats()
 
         assert stats is not None
@@ -123,7 +129,7 @@ class TestRedisCacheInvalidationStrategies:
     @pytest.mark.asyncio
     async def test_invalidate_by_pattern(self):
         """Test cache invalidation by pattern."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Set multiple keys with pattern
         await cache.set("user:1:profile", "data1")
@@ -146,7 +152,7 @@ class TestRedisCacheInvalidationStrategies:
     @pytest.mark.asyncio
     async def test_invalidate_by_tags(self):
         """Test cache invalidation by tags."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Set keys with tags
         await cache.set_with_tags("key1", "value1", tags=["tag1", "tag2"])
@@ -167,7 +173,7 @@ class TestRedisCacheInvalidationStrategies:
     @pytest.mark.asyncio
     async def test_set_with_tags(self):
         """Test setting cache values with tags."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Set key with tags
         await cache.set_with_tags(
@@ -187,7 +193,7 @@ class TestRedisCacheInvalidationStrategies:
     @pytest.mark.asyncio
     async def test_complex_invalidation_scenarios(self):
         """Test complex invalidation scenarios."""
-        cache = RedisCache(redis_url="redis://localhost:6379")
+        cache = RedisCache(redis_url=REDIS_TEST_URL)
 
         # Set up complex cache structure
         await cache.set("user:1:profile", "profile1")
@@ -214,3 +220,32 @@ class TestRedisCacheInvalidationStrategies:
 
         # Verify user:2 profile still exists
         assert await cache.get("user:2:profile") == "profile2"
+
+
+async def test_shared_context_reads_and_second_worker_expiry(tmp_path):
+    import uuid
+
+    from jvspatial.cache.layered import LayeredCache
+    from jvspatial.core.context import GraphContext
+    from jvspatial.core.entities import Node
+    from jvspatial.db.jsondb import JsonDB
+
+    prefix = f"test:{uuid.uuid4().hex}:"
+    writer = RedisCache(redis_url=REDIS_TEST_URL, prefix=prefix, ttl=30)
+    reader = LayeredCache(l2_url=REDIS_TEST_URL, l2_prefix=prefix, l2_ttl=30)
+    try:
+        source = GraphContext(JsonDB(str(tmp_path)), cache_backend=writer)
+        target = GraphContext(JsonDB(str(tmp_path)), cache_backend=reader)
+        entity = await source.save(Node(id="n.Node.sample"))
+        with patch.object(target.database, "get", AsyncMock()) as fetch:
+            assert (await target.get(Node, entity.id))._graph_context is target
+            fetch.assert_not_awaited()
+        await writer.set("expiring", {"value": 1}, ttl=10)
+        client = await writer._get_client()
+        await client.pexpire(prefix + "expiring", 500)
+        assert await reader.get("expiring") == {"value": 1}
+        assert not await reader.l1.exists("expiring")
+    finally:
+        await writer.clear()
+        await reader.close()
+        await writer.close()

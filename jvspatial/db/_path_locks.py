@@ -23,7 +23,7 @@ key) with the following properties:
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -50,59 +50,39 @@ class PathLockManager:
         self._max_locks = max_locks
         # OrderedDict gives us O(1) move-to-end for LRU.
         self._locks: "OrderedDict[str, threading.Lock]" = OrderedDict()
-        # Guards mutations of self._locks. Held only briefly.
+        # Count both waiting and active users. A lock stays pinned from lookup
+        # until its final caller releases it, including handoff between threads.
+        self._users: Counter[str] = Counter()
         self._registry_lock = threading.Lock()
 
-    def _get_or_create_lock(self, key: str) -> threading.Lock:
-        """Return the lock for ``key``, creating it if needed.
-
-        Updates LRU order. May evict an idle lock if at capacity.
-        """
-        with self._registry_lock:
-            if key in self._locks:
-                self._locks.move_to_end(key)
-                return self._locks[key]
-
-            # At capacity? Try to evict the oldest *unheld* lock. If every
-            # lock is held (rare, would mean ``max_locks`` distinct paths
-            # are simultaneously being written to), we let the table grow
-            # by one rather than block -- correctness over strict bound.
-            if len(self._locks) >= self._max_locks:
-                self._evict_idle_lock()
-
-            new_lock = threading.Lock()
-            self._locks[key] = new_lock
-            return new_lock
-
-    def _evict_idle_lock(self) -> None:
-        """Drop one unheld lock from the LRU end of the table.
-
-        Caller must already hold ``self._registry_lock``.
-        """
-        for evict_key in list(self._locks.keys()):
-            candidate = self._locks[evict_key]
-            # ``Lock.acquire(blocking=False)`` returns True only if the
-            # lock was free. If we get it, we immediately release and
-            # delete the entry (no waiter could grab it because callers
-            # always go through ``_get_or_create_lock`` which holds
-            # ``_registry_lock`` for the lookup).
-            if candidate.acquire(blocking=False):
-                try:
-                    del self._locks[evict_key]
-                finally:
-                    candidate.release()
-                return
-        # All locks held: caller will let the table grow by one.
+    def _trim(self) -> None:
+        """Evict idle entries under the registry lock, oldest first."""
+        if len(self._locks) > self._max_locks:
+            for key in list(self._locks):
+                if key not in self._users:
+                    del self._locks[key]
+                    if len(self._locks) <= self._max_locks:
+                        break
 
     @contextmanager
     def lock(self, key: str) -> Iterator[None]:
         """Acquire the lock for ``key`` for the duration of the ``with`` block."""
-        threading_lock = self._get_or_create_lock(key)
-        threading_lock.acquire()
+        with self._registry_lock:
+            if key not in self._locks:
+                self._locks[key] = threading.Lock()
+            lock = self._locks[key]
+            self._locks.move_to_end(key)
+            self._users[key] += 1
+            self._trim()
         try:
-            yield
+            with lock:
+                yield
         finally:
-            threading_lock.release()
+            with self._registry_lock:
+                self._users[key] -= 1
+                if not self._users[key]:
+                    del self._users[key]
+                self._trim()
 
     def __len__(self) -> int:
         """Return the current number of cached locks (for tests + ops)."""

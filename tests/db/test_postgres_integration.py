@@ -968,3 +968,80 @@ async def test_observed_driver_work_is_numeric_and_loggers_are_removed(pg_db):
         _io_metrics.reset(token)
     async with pg_db._acquire_conn() as connection:
         assert not connection._con._query_loggers
+
+
+async def test_entity_and_transaction_reads_consult_postgres(pg_db_rls):
+    from unittest.mock import AsyncMock, patch
+
+    from jvspatial.core.context import (
+        GraphContext,
+        begin_request_identity_map,
+        end_request_identity_map,
+        graph_transaction,
+    )
+    from jvspatial.core.entities import Node
+    from jvspatial.db._cache import CachingDatabase
+
+    db = CachingDatabase(pg_db_rls)
+    ctx = GraphContext(db)
+    await pg_db_rls.enable_rls("node")
+    for tenant in ("acme", "beta"):
+        async with db.tenant(tenant):
+            await db.save(
+                "node",
+                {
+                    "id": f"n.Node.{tenant}",
+                    "entity": "Node",
+                    "tenant_id": tenant,
+                    "context": {},
+                },
+            )
+    token = begin_request_identity_map()
+    try:
+        for tenant in ("acme", "beta"):
+            async with db.tenant(tenant):
+                rows = await pg_db_rls.find("node", {})
+                assert [row["id"] for row in rows] == [f"n.Node.{tenant}"]
+                rid = rows[0]["id"]
+                with patch.object(
+                    pg_db_rls, "get", AsyncMock(wraps=pg_db_rls.get)
+                ) as read:
+                    assert await db.get("node", rid) == rows[0]
+                    assert (await ctx.get(Node, rid)).id == rid
+                    assert (await ctx.get(Node, rid)).id == rid
+                    assert read.await_count == 3
+                async with graph_transaction(db) as txn:
+                    handle = txn.database
+                    with patch.object(
+                        handle, "find_many", AsyncMock(wraps=handle.find_many)
+                    ) as batch:
+                        assert [n.id for n in await txn.get_batch(Node, [rid])] == [rid]
+                        assert [n.id for n in await txn.get_batch(Node, [rid])] == [rid]
+                        assert batch.await_count == 2
+        assert db.cache_stats()["size"] == 0
+    finally:
+        end_request_identity_map(token)
+
+
+async def test_implicit_tenant_comes_from_the_writing_connection(pg_db_rls):
+    db = pg_db_rls
+    await db.enable_rls("node", tenant_required=True)
+    async with db.tenant("acme"):
+        await db.save("node", {"id": "plain"})
+        assert (await db.bulk_save_detailed("node", [{"id": "bulk"}])).all_saved
+        assert (await db.insert_if_absent("node", {"id": "claimed"})).created
+        tx = await db.begin_transaction()
+        try:
+            async with db.tenant("beta"):
+                await tx.save("node", {"id": "transaction"})
+            await tx.commit()
+        finally:
+            await tx.rollback()
+        assert {r["id"] for r in await db.find("node", {})} == {
+            "plain",
+            "bulk",
+            "claimed",
+            "transaction",
+        }
+    async with db.tenant("beta"):
+        assert await db.find("node", {}) == []

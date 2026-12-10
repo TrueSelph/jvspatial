@@ -302,15 +302,18 @@ class Server(
                     provider="local",
                     root_dir=self.config.file_storage.file_storage_root,
                     base_url=self.config.file_storage.file_storage_base_url,
-                    max_file_size=self.config.file_storage.file_storage_max_size,
+                    max_size_mb=self.config.file_storage.file_storage_max_size
+                    / (1024 * 1024),
                 )
             elif self.config.file_storage.file_storage_provider == "s3":
                 self._file_interface = create_storage(
                     provider="s3",
                     bucket_name=self.config.file_storage.s3_bucket_name,
-                    region=self.config.file_storage.s3_region,
-                    access_key=self.config.file_storage.s3_access_key,
-                    secret_key=self.config.file_storage.s3_secret_key,
+                    max_size_mb=self.config.file_storage.file_storage_max_size
+                    / (1024 * 1024),
+                    region_name=self.config.file_storage.s3_region,
+                    access_key_id=self.config.file_storage.s3_access_key,
+                    secret_access_key=self.config.file_storage.s3_secret_key,
                     endpoint_url=self.config.file_storage.s3_endpoint_url,
                 )
             else:

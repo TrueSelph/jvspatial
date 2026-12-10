@@ -6,7 +6,7 @@ robust persistence and business logic application layers. This enhanced version
 maintains the original inheritance hierarchy while providing simplified APIs.
 
 Key Features:
-- Maintained inheritance hierarchy: Object → Node → Edge/Walker
+- Node and Edge inherit from Object. Root inherits from Node.
 - Enhanced classes with simplified decorator support
 - Simplified decorator system (@attribute, @endpoint)
 - Direct instantiation (no complex factories)
@@ -16,10 +16,10 @@ Key Features:
 
 Main Exports (Import from top level):
     Core Entities (Maintaining Original Hierarchy):
-        - Object: Base class for all entities
+        - Object: Base class for persistable entities
         - Node: Graph nodes with spatial data (inherits from Object)
         - Edge: Relationships between nodes (inherits from Object)
-        - Walker: Graph traversal and pathfinding (inherits from Object)
+        - Walker: Traversal agent with a visit queue and reporting hooks
         - Root: Singleton root node (inherits from Node)
         - GraphContext: Graph database context
 
@@ -47,7 +47,7 @@ Example:
     # Node inherits from Object with all original functionality
     node = Node(id="test-node")
 
-    # Walker inherits from Object with all original functionality
+    # Start a walker at a node
     walker = Walker()
     await walker.spawn(node)
 """

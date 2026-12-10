@@ -267,3 +267,30 @@ async def test_dynamo_scan_page_residual_and_native_resume(monkeypatch):
     assert scan.call_args.kwargs["ExclusiveStartKey"] == key
     with pytest.raises(ValueError, match="match"):
         await db.scan_page("other", query, cursor=cursor)
+
+
+async def test_dynamo_count_checks_every_residual_predicate():
+    db = StubDynamo(True)
+    query = {
+        "context.category": "alpha",
+        "context.status": "open",
+        "context.score": {"$gt": 50},
+    }
+    assert await db.count("object", query) == 1
+
+
+def test_adapters_share_the_public_error_hierarchy():
+    from jvspatial import exceptions
+    from jvspatial.db.database import DatabaseError, VersionConflictError
+
+    assert DatabaseError is exceptions.DatabaseError
+    assert issubclass(VersionConflictError, exceptions.DatabaseError)
+    assert VersionConflictError is exceptions.VersionConflictError
+
+
+def test_public_traversal_exception_imports_are_the_entity_signals():
+    from jvspatial import exceptions
+    from jvspatial.core.entities import TraversalPaused, TraversalSkipped
+
+    assert exceptions.TraversalPaused is TraversalPaused
+    assert exceptions.TraversalSkipped is TraversalSkipped

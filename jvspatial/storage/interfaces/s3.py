@@ -8,7 +8,17 @@ import asyncio
 import hashlib
 import logging
 from asyncio import to_thread
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, cast
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Union,
+    cast,
+)
 
 from jvspatial.env import env
 from jvspatial.utils.retry import retry_async
@@ -76,21 +86,6 @@ def _is_s3_throttle_error(exc: BaseException) -> bool:
     meta = getattr(exc, "response", {}).get("ResponseMetadata", {}) or {}
     status = meta.get("HTTPStatusCode")
     return status in (500, 502, 503, 504)
-
-
-# Direct serve extensions (small text files that can be sent directly)
-DIRECT_SERVE_EXTENSIONS = {
-    ".pdf",
-    ".html",
-    ".txt",
-    ".js",
-    ".css",
-    ".json",
-    ".xml",
-    ".svg",
-    ".csv",
-    ".ico",
-}
 
 
 class S3FileInterface(FileStorageInterface):
@@ -703,46 +698,9 @@ class S3FileInterface(FileStorageInterface):
                 logger.error(f"Failed to generate pre-signed URL: {e}")
             return None
 
-    async def serve_file(self, file_path: str) -> AsyncIterator[bytes]:  # type: ignore[override,misc]
-        """Serve file from S3.
-
-        For S3, this determines whether to serve directly (small text files)
-        or stream (large binary files) based on file extension.
-
-        Args:
-            file_path: Relative file path (S3 key)
-
-        Yields:
-            File content chunks
-
-        Raises:
-            FileNotFoundError: If file doesn't exist
-        """
-
-        logger.debug(f"Serving file from S3: {file_path}")
-
-        # Check if file exists
-        if not await self.file_exists(file_path):
-            raise FileNotFoundError(
-                f"File not found in S3: {file_path}", file_path=file_path
-            )
-
-        # Determine serving strategy based on extension
-        from pathlib import Path
-
-        extension = Path(file_path).suffix.lower()
-
-        if extension in DIRECT_SERVE_EXTENSIONS:
-            # Direct serve for small text files
-            logger.debug(f"Direct serving {extension} file")
-            content = await self.get_file(file_path)
-            if content:
-                yield content
-        else:
-            # Stream for other files (likely large or binary)
-            logger.debug(f"Streaming {extension} file")
-            async for chunk in self.stream_file(file_path):
-                yield chunk
+    def serve_file(self, file_path: str) -> AsyncIterator[bytes]:
+        """Stream the file through the provider's owned reader."""
+        return self.stream_file(file_path)
 
     async def list_files(
         self, prefix: str = "", max_results: int = 1000
@@ -805,9 +763,13 @@ class S3FileInterface(FileStorageInterface):
             "url_expiration_default": self.url_expiration,
         }
 
-    # File versioning methods (placeholder implementations)
+    # Version snapshots use ordinary S3 object keys.
     async def create_version(
-        self, file_path: str, content: bytes, metadata: Optional[Dict[str, Any]] = None
+        self,
+        file_path: str,
+        content: bytes,
+        version: Optional[Union[str, Dict[str, Any]]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Create a new version of a file.
 
@@ -819,10 +781,16 @@ class S3FileInterface(FileStorageInterface):
         Returns:
             Version ID
         """
-        # Placeholder implementation - S3 versioning would be implemented here
         import uuid
 
-        version_id = str(uuid.uuid4())
+        # The original S3 signature accepted metadata as the third argument.
+        if isinstance(version, dict):
+            if metadata is not None:
+                raise TypeError("metadata specified twice")
+            metadata, version = version, None
+        version_id = self._validate_version(
+            version if version is not None else str(uuid.uuid4())
+        )
 
         # Save the versioned file
         version_path = f"{file_path}/versions/{version_id}"
@@ -840,8 +808,7 @@ class S3FileInterface(FileStorageInterface):
         Returns:
             File content for the specified version
         """
-        # Placeholder implementation
-        version_path = f"{file_path}/versions/{version}"
+        version_path = f"{file_path}/versions/{self._validate_version(version)}"
         content = await self.get_file(version_path)
         if content is None:
             raise FileNotFoundError(f"Version {version} not found for file {file_path}")
@@ -856,22 +823,28 @@ class S3FileInterface(FileStorageInterface):
         Returns:
             List of version information dictionaries
         """
-        # Placeholder implementation
-        versions_prefix = f"{file_path}/versions/"
-        files = await self.list_files(prefix=versions_prefix)
-
+        prefix = self._sanitize_key(file_path) + "/versions/"
+        params: Dict[str, Any] = {"Bucket": self.bucket_name, "Prefix": prefix}
         versions = []
-        for file_info in files:
-            version_id = file_info["path"].split("/")[-1]
-            versions.append(
-                {
-                    "version_id": version_id,
-                    "created_at": file_info["modified_at"],
-                    "size": file_info["size"],
-                    "checksum": file_info["checksum"],
-                }
-            )
-
+        while True:
+            try:
+                page = await asyncio.to_thread(self.s3_client.list_objects_v2, **params)
+            except (self._ClientError, self._BotoCoreError) as exc:
+                raise self._handle_s3_error(exc, "list_versions") from exc
+            for obj in page.get("Contents", []):
+                version = obj["Key"][len(prefix) :]
+                if version and "/" not in version:
+                    versions.append(
+                        {
+                            "version_id": version,
+                            "created_at": obj["LastModified"].isoformat(),
+                            "size": obj["Size"],
+                            "checksum": obj.get("ETag", "").strip('"'),
+                        }
+                    )
+            if not page.get("IsTruncated"):
+                break
+            params["ContinuationToken"] = page["NextContinuationToken"]
         return versions
 
     async def delete_version(self, file_path: str, version: str) -> bool:
@@ -884,8 +857,7 @@ class S3FileInterface(FileStorageInterface):
         Returns:
             True if version was deleted, False otherwise
         """
-        # Placeholder implementation
-        version_path = f"{file_path}/versions/{version}"
+        version_path = f"{file_path}/versions/{self._validate_version(version)}"
         return await self.delete_file(version_path)
 
     async def get_latest_version(self, file_path: str) -> bytes:
@@ -897,11 +869,7 @@ class S3FileInterface(FileStorageInterface):
         Returns:
             File content for the latest version
         """
-        # Placeholder implementation
-        versions = await self.list_versions(file_path)
-        if not versions:
+        latest = await self.get_latest_version_id(file_path)
+        if latest is None:
             raise FileNotFoundError(f"No versions found for file {file_path}")
-
-        # Get the latest version (assuming they're sorted by creation time)
-        latest_version = versions[-1]["version_id"]
-        return await self.get_version(file_path, latest_version)
+        return await self.get_version(file_path, latest)

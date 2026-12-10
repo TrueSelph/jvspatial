@@ -91,7 +91,7 @@ for user_id in user_ids:
     user = await User.get(user_id)  # N queries
 
 # Good: Single bulk query
-users = await User.get_many(user_ids)  # 1 query (chunked at 500 ids internally)
+users = await ctx.get_batch(User, user_ids)  # Uses the configured backend in batches
 ```
 
 #### Multi-hop neighbors (`neighborhood`)
@@ -124,106 +124,17 @@ class FastWalker(Walker):
 Defaults preserve legacy one-node-per-step behavior. See
 [graph-traversal.md](graph-traversal.md) § Framework prefetch.
 
-### Batch Processing
+### Batch processing
 
-```python
-# Efficient batch updates
-class BatchProcessor(Walker):
-    batch_size = 100
-    current_batch = []
+Use `await ctx.save_batch(entities)` for a collection of entities bound to the same graph context. For raw records on one backend, `bulk_save_detailed(collection, records)` returns a structured result. Inspect failures before treating the batch as persisted.
 
-    async def process_batch(self):
-        if len(self.current_batch) >= self.batch_size:
-            await self.db.bulk_save(self.current_batch)
-            self.current_batch = []
+## Caching strategies
 
-    @on_visit(Node)
-    async def process_node(self, here: Node):
-        self.current_batch.append(here)
-        await self.process_batch()
-```
+Use `create_cache("memory")` for local computed values or configure a Redis backend for JSON-serializable results. Scope cache keys to the data and permissions that produced them, and set a TTL appropriate to the caller. See [caching](caching.md).
 
-## Caching Strategies
+## Walker optimization
 
-### Multi-Layer Caching
-
-```python
-from jvspatial.cache import Cache
-
-# Configure multi-layer cache
-cache = Cache([
-    MemoryCache(max_size=1000),  # Fast, in-memory
-    RedisCache(url="redis://localhost:6379")  # Distributed
-])
-
-class CachedWalker(Walker):
-    async def visit_node(self, node):
-        cache_key = f"analysis:{node.id}"
-
-        # Check cache first
-        if result := await cache.get(cache_key):
-            return result
-
-        # Perform analysis
-        result = await self.analyze(node)
-
-        # Cache result
-        await cache.set(
-            cache_key,
-            result,
-            expire_in=3600
-        )
-
-        return result
-```
-
-### Query Result Caching
-
-```python
-from jvspatial.cache import cached_query
-
-class CachedRepository:
-    @cached_query(ttl=300)  # Cache for 5 minutes
-    async def get_active_users(self):
-        return await User.find({"active": True})
-```
-
-## Walker Optimization
-
-### Parallel Processing
-
-```python
-from jvspatial.walkers import ParallelWalker
-
-class FastWalker(ParallelWalker):
-    max_workers = 4
-
-    async def process_node(self, node):
-        # Nodes processed in parallel
-        result = await self.heavy_computation(node)
-        await self.store_result(result)
-```
-
-### Memory Management
-
-```python
-class MemoryEfficientWalker(Walker):
-    max_results = 1000
-
-    async def visit_node(self, node):
-        # Process in chunks to manage memory
-        chunk = await self.get_chunk(node)
-
-        for item in chunk:
-            # Process each item
-            result = await self.process_item(item)
-
-            # Emit results immediately
-            await self.emit_result(result)
-
-            # Clear processed data
-            del item
-```
+Bound the frontier, limit the relationships each hook follows and measure database reads per traversal. The walker exposes batch and prefetch controls; see [graph traversal](graph-traversal.md#framework-prefetch).
 
 ## Deferred Saves
 
@@ -411,38 +322,26 @@ filtered = await User.find({"context.user_id": "123", "context.status": "active"
 
 ### Transparent DynamoDB Indexing
 
-DynamoDB implementation automatically:
-- Extracts indexed fields from JSON data
-- Stores them as top-level attributes for GSI support
-- Creates Global Secondary Indexes (GSI) when `create_index()` is called
-- Optimizes queries to use GSIs instead of table scans
+The adapter's `create_index()` declares string keys and writes matching
+nonempty string values into top-level index attributes. Other value types
+remain in the JSON document. Single-field equality queries can use a GSI when
+the key type matches. Numeric, boolean and compound-only filters use document
+matching so sparse index membership cannot exclude qualifying records.
+Server-side `COUNT` requires complete predicate coverage. Other counts evaluate
+the remaining conditions before reporting a total.
 
-This is completely transparent - no code changes needed, just use `indexed=True` annotations.
+### Selective field loading
 
-### Selective Field Loading
+Use the database's `find_projected` API for selected record fields. Check `supports_native_projected_reads` when transfer size matters. The portable implementation can load records before projecting them.
 
-```python
-# Load only needed fields
-users = await User.find(
-    {"active": True},
-    projection=["id", "name", "email"]
-)
+### Connection pooling
 
-# Efficient counting without loading records
-active_count = await User.count({"active": True})  # Much faster than len(await User.find(...))
-```
-
-### Connection Pooling
+PostgreSQL accepts `min_size` and `max_size` when constructing the adapter.
 
 ```python
-from jvspatial.db import configure_pool
+from jvspatial.db import create_database
 
-# Configure database connection pool
-configure_pool(
-    min_size=5,
-    max_size=20,
-    max_idle_time=30
-)
+db = create_database("postgres", dsn=database_url, min_size=2, max_size=10)
 ```
 
 ## Best Practices

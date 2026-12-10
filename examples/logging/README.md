@@ -191,7 +191,7 @@ The pre-registered CUSTOM level number (25).
 
 ### Additional Resources
 
-- [Database Logging Documentation](../../docs/md/database-logging.md) (if exists)
+- [Database Logging Documentation](../../docs/md/logging-service.md)
 - [jvspatial Logging Documentation](../../jvspatial/logging/__init__.py)
 - [Python Logging Documentation](https://docs.python.org/3/library/logging.html)
 

@@ -32,7 +32,7 @@ async def simple_webhook(payload: dict, endpoint):
 
 ```python
 from jvspatial.api import endpoint
-from jvspatial.core.entities import Walker, Node, on_visit
+from jvspatial.core import Walker, Node, on_visit
 
 @endpoint("/webhook/data-update", webhook=True)
 class DataUpdateWalker(Walker):

@@ -353,3 +353,58 @@ async def test_postgres_bulk_preserves_physical_vectors(pg_db_paged):
         "vectors", {"embedding": {"$near": [1, 0], "$limit": 2}}
     )
     assert [row["id"] for row in ranked] == ["near", "far"]
+
+
+async def test_postgres_atomic_vector_replacement(pg_db_paged):
+    import asyncpg
+
+    db = pg_db_paged
+    await db.enable_vector_column("vectors", "embedding", dim=2)
+    await db.save("vectors", {"id": "v", "embedding": [1, 0]})
+    with pytest.raises(asyncpg.DataError):
+        await db.save("vectors", {"id": "v", "embedding": [0, 1, 0]})
+    assert (await db.get("vectors", "v"))["embedding"] == [1, 0]
+    for record in ({"id": "v"}, {"id": "v", "embedding": None}):
+        await db.save("vectors", {"id": "v", "embedding": [1, 0]})
+        assert (await db.bulk_save_detailed("vectors", [record])).all_saved
+        async with db._acquire_conn() as conn:
+            assert await conn.fetchval(
+                f"SELECT embedding IS NULL FROM {db.schema_name}.vectors WHERE id='v'"
+            )
+
+
+async def test_managed_mode_refuses_drop_deprecated_indexes():
+    from jvspatial.db.indexes import ManagedSchemaError
+    from jvspatial.db.postgres import PostgresDB
+
+    db = PostgresDB(dsn="postgres://unused", index_creation="managed")
+    with pytest.raises(ManagedSchemaError):
+        await db.drop_deprecated_indexes({"node": ["old_idx"]})
+
+
+async def test_postgres_conditional_and_transactional_writes_publish_vectors(
+    pg_db_paged,
+):
+    db = pg_db_paged
+    await db.enable_vector_column("vectors", "embedding", dim=2)
+    record = {"id": "v", "embedding": [1, 0]}
+    assert (await db.insert_if_absent("vectors", record)).created
+
+    async def read_vector():
+        async with db._acquire_conn() as conn:
+            return await conn.fetchval(
+                f"SELECT embedding::text FROM {db.schema_name}.vectors WHERE id='v'"
+            )
+
+    assert await read_vector() == "[1,0]"
+    await db.find_one_and_update(
+        "vectors", {"id": "v"}, {"$set": {"embedding": [0, 1]}}
+    )
+    assert await read_vector() == "[0,1]"
+    tx = await db.begin_transaction()
+    try:
+        await tx.save("vectors", {"id": "v"})
+        await tx.commit()
+    finally:
+        await tx.rollback()
+    assert await read_vector() is None

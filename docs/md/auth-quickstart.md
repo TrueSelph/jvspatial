@@ -249,7 +249,7 @@ async def advanced_ops():
 
 ```python
 from jvspatial.api import endpoint
-from jvspatial.core.entities import Walker, Node, on_visit
+from jvspatial.core import Walker, Node, on_visit
 
 @endpoint("/spatial/query", auth=True, permissions=["read_spatial"])
 class SpatialQuery(Walker):

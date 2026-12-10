@@ -10,7 +10,6 @@ The hybrid approach provides:
 3. No circular imports: Base exceptions here, specific ones in modules
 """
 
-import contextlib
 from typing import Any, Dict, Optional
 
 # Import API exceptions for re-export
@@ -156,22 +155,25 @@ class FieldValidationError(ValidationError):
 # MODULE-SPECIFIC EXCEPTION IMPORTS
 # =============================================================================
 
-# Import core exceptions
-with contextlib.suppress(ImportError):
-    from .core.entities import (  # type: ignore[attr-defined]
-        TraversalPaused,
-        TraversalSkipped,
-    )
+
+class TraversalSkipped(JVSpatialError):
+    """Walker-skip signal raised by ``Walker.skip()``.
+
+    Abandons processing of the current node and continues with the
+    next queued node. Replaces the historical
+    ``raise JVSpatialError("Node skipped")`` pattern that relied on
+    substring-matching the error message — a fragile contract that any
+    unrelated exception containing the phrase would silently trigger
+    (audit §2.9 / SPEC §6.5).
+    """
 
 
-# Import database exceptions
-with contextlib.suppress(ImportError):
-    from .db.database import VersionConflictError  # type: ignore[attr-defined]
+class TraversalPaused(JVSpatialError):
+    """Walker-pause signal raised by ``Walker.pause()``.
 
-
-# Import API exceptions from api module
-with contextlib.suppress(ImportError):
-    from .api.exceptions import JVSpatialAPIException  # type: ignore[attr-defined]
+    Callers catch this exception to resume later via
+    ``Walker.resume()``.
+    """
 
 
 # =============================================================================
@@ -183,7 +185,12 @@ with contextlib.suppress(ImportError):
 class DatabaseError(JVSpatialError):
     """Base exception for database-related operations."""
 
-    pass
+    def __init__(self, message: str = "", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message, details)
+
+
+class VersionConflictError(DatabaseError):
+    """Raised when a document version conflict occurs during update."""
 
 
 class ConnectionError(DatabaseError):
@@ -476,7 +483,7 @@ __all__ = [
     "ObjectNotFoundError",
     "DuplicateEntityError",
     "FieldValidationError",
-    # Core exceptions (from entities)
+    # Core traversal exceptions
     "TraversalPaused",
     "TraversalSkipped",
     # Database exceptions

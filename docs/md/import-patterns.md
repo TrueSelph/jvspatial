@@ -34,7 +34,7 @@ from jvspatial.core.node import Node  # Too specific
 ### **Server & API**
 
 ```python
-# ✅ Best: Import from api (ServerConfig is not in top-level jvspatial)
+# ✅ Best: Import from api (ServerConfig is also available from jvspatial)
 from jvspatial.api import Server, ServerConfig, endpoint
 
 # ✅ Also good: Server from main package
@@ -81,7 +81,8 @@ from jvspatial.api.endpoints.decorators import endpoint_field  # Wrong module
 
 ```python
 # ✅ Best: Import from core (preferred)
-from jvspatial.core import on_visit, on_exit, attribute
+from jvspatial.core import on_visit, on_exit
+from jvspatial import attribute
 
 # ✅ Also good: Import from decorators module
 from jvspatial.core.decorators import on_visit, on_exit
@@ -99,7 +100,7 @@ For `@endpoint`-decorated functions and Walkers to register automatically, their
 # ✅ Best: Import API package in main before Server()
 import app.api  # noqa: F401
 
-server = Server(title="My API", ...)
+server = Server(title="My API")
 
 # ✅ Also good: Import submodules in package __init__
 # app/api/__init__.py
@@ -117,7 +118,7 @@ from app.api import users, process, feed
 from jvspatial.db import create_database
 
 # ✅ For specific backends
-from jvspatial.db import Database, JsonDatabase, MongoDBDatabase
+from jvspatial.db import Database, JsonDB, MongoDB
 
 # ❌ Avoid: Import base classes directly
 from jvspatial.db.database import Database  # Only for subclassing
@@ -166,10 +167,10 @@ from jvspatial.storage.interfaces import (
 )
 
 # ✅ For managers
-from jvspatial.storage.managers import ProxyManager
+from jvspatial.storage.managers import URLProxyManager
 
 # ✅ For models
-from jvspatial.storage.models import FileMetadata
+from jvspatial.storage.models import URLProxy
 
 # ❌ Avoid: Import from base files
 from jvspatial.storage.interfaces.base import FileStorageInterface  # Too specific

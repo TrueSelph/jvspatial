@@ -2,7 +2,8 @@
 
 Wraps any backend with an LRU + TTL cache for ``get()`` calls. Writes
 (``save``, ``delete``, ``find_one_and_update``, ``find_one_and_delete``)
-invalidate the cached entry. ``find()`` is **not** cached: results
+refresh or invalidate this wrapper's local entries. Writes through a separate
+adapter or a transaction handle can leave entries stale. ``find()`` results
 depend on the full collection state and a stale list is much harder to
 recover from than a stale single-record read.
 
@@ -36,6 +37,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from copy import deepcopy
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
 from jvspatial.db.database import BulkSaveResult, Database, InsertIfAbsentResult
@@ -49,6 +51,29 @@ logger = logging.getLogger(__name__)
 # absence). Negative caching is bounded by the same TTL so a record
 # created right after a miss becomes visible at most ``ttl`` later.
 _CacheEntry = Tuple[float, Optional[Dict[str, Any]]]
+
+
+class _CacheTransaction:
+    """Forward native transaction operations and expire cached reads on completion."""
+
+    def __init__(self, handle, clear_cache):
+        self.handle = handle
+        self._clear_cache = clear_cache
+
+    def __getattr__(self, name):
+        return getattr(self.handle, name)
+
+    async def commit(self):
+        try:
+            return await self.handle.commit()
+        finally:
+            self._clear_cache()
+
+    async def rollback(self):
+        try:
+            return await self.handle.rollback()
+        finally:
+            self._clear_cache()
 
 
 class CachingDatabase(Database):
@@ -86,6 +111,7 @@ class CachingDatabase(Database):
         self._ttl = ttl_seconds
         self._cache: "OrderedDict[Tuple[str, str], _CacheEntry]" = OrderedDict()
         self._lock = threading.Lock()
+        self._generation = 0
         self._stats = {"hits": 0, "misses": 0, "evictions": 0, "invalidations": 0}
         # Inherit the wrapped backend's transaction capability flag so
         # callers see the right answer.
@@ -97,7 +123,10 @@ class CachingDatabase(Database):
     # ----- helpers ----------------------------------------------------
 
     def _enabled(self) -> bool:
-        if self._max_entries == 0:
+        if (
+            self._max_entries == 0
+            or getattr(self.inner, "requires_policy_reads", False) is True
+        ):
             return False
         if is_serverless_mode():
             return False
@@ -119,12 +148,22 @@ class CachingDatabase(Database):
             return entry
 
     def _cache_put(
-        self, collection: str, rec_id: str, payload: Optional[Dict[str, Any]]
+        self,
+        collection: str,
+        rec_id: str,
+        payload: Optional[Dict[str, Any]],
+        *,
+        generation: Optional[int] = None,
     ) -> None:
         key = (collection, rec_id)
         deadline = time.monotonic() + self._ttl if self._ttl > 0 else float("inf")
         with self._lock:
-            self._cache[key] = (deadline, payload)
+            if generation is None:
+                # A confirmed write supersedes any read already in flight.
+                self._generation += 1
+            elif generation != self._generation:
+                return
+            self._cache[key] = (deadline, deepcopy(payload))
             self._cache.move_to_end(key)
             while len(self._cache) > self._max_entries:
                 self._cache.popitem(last=False)
@@ -133,6 +172,7 @@ class CachingDatabase(Database):
     def _invalidate(self, collection: str, rec_id: str) -> None:
         key = (collection, rec_id)
         with self._lock:
+            self._generation += 1
             if self._cache.pop(key, None) is not None:
                 self._stats["invalidations"] += 1
 
@@ -146,6 +186,7 @@ class CachingDatabase(Database):
     def clear_cache(self) -> None:
         """Drop all cached entries. Doesn't touch the underlying database."""
         with self._lock:
+            self._generation += 1
             self._cache.clear()
 
     # ----- Database protocol -----------------------------------------
@@ -186,14 +227,15 @@ class CachingDatabase(Database):
             with self._lock:
                 self._stats["hits"] += 1
             _deadline, payload = entry
-            return None if payload is None else dict(payload)
+            return deepcopy(payload)
         with self._lock:
             self._stats["misses"] += 1
+            generation = self._generation
         result = await self.inner.get(collection, id)
         # Cache both hits and misses (negative caching) so a tight
         # loop calling get() for a missing id doesn't slam the
         # backend.
-        self._cache_put(collection, id, dict(result) if result is not None else None)
+        self._cache_put(collection, id, result, generation=generation)
         return result
 
     async def delete(self, collection: str, id: str) -> None:
@@ -322,10 +364,11 @@ class CachingDatabase(Database):
                 self._stats["hits"] += 1
             _deadline, payload = entry
             if payload is not None:
-                cached_hits[rid] = dict(payload)
+                cached_hits[rid] = deepcopy(payload)
 
         with self._lock:
             self._stats["misses"] += len(misses)
+            generation = self._generation
 
         fetched: Dict[str, Dict[str, Any]] = {}
         if misses:
@@ -336,7 +379,8 @@ class CachingDatabase(Database):
                 self._cache_put(
                     collection,
                     rid,
-                    dict(fetched[rid]) if rid in fetched else None,
+                    fetched.get(rid),
+                    generation=generation,
                 )
         out = dict(cached_hits)
         out.update(fetched)
@@ -476,7 +520,30 @@ class CachingDatabase(Database):
     def __getattr__(self, name: str) -> Any:
         """Forward unknown attribute access to the wrapped database."""
         # Only consulted for attributes we didn't define ourselves.
-        return getattr(self.inner, name)
+        method = getattr(self.inner, name)
+        if name == "begin_transaction":
+
+            async def begin(*args: Any, **kwargs: Any):
+                handle = await method(*args, **kwargs)
+                if handle is None or not self._enabled():
+                    return handle
+                return _CacheTransaction(handle, self.clear_cache)
+
+            return begin
+        if name in {"commit_transaction", "rollback_transaction"}:
+
+            async def finish(handle, *args: Any, **kwargs: Any):
+                if isinstance(handle, _CacheTransaction):
+                    handle = handle.handle
+                try:
+                    return await method(handle, *args, **kwargs)
+                finally:
+                    # Native handles also offer writes whose affected IDs are
+                    # unknown here. Expire hits, misses and in-flight fills.
+                    self.clear_cache()
+
+            return finish
+        return method
 
 
 __all__ = ["CachingDatabase"]

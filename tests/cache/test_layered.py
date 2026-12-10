@@ -113,3 +113,36 @@ class TestLayeredCache:
         assert "backend" in stats
         assert "l1_backend" in stats
         assert "l1_cache_size" in stats
+
+
+async def test_layered_remote_reads_respect_remaining_ttl():
+    pytest.importorskip("redis")
+    from unittest.mock import patch
+
+    cache = LayeredCache(l2_ttl=90)
+    pipeline = MagicMock()
+    pipeline.execute = AsyncMock(return_value=(cache.l2._serialize("remote"), 800))
+    client = MagicMock()
+    client.get = AsyncMock(return_value=cache.l2._serialize("remote"))
+    client.pipeline.return_value = pipeline
+    with patch.object(cache.l2, "_get_client", AsyncMock(return_value=client)):
+        assert await cache.get("item") == "remote"
+    # A value within one second of expiry is returned without promotion.
+    assert await cache.l1.get("item") is None
+
+
+async def test_layered_write_applies_default_expiry():
+    pytest.importorskip("redis")
+    from unittest.mock import patch
+
+    cache = LayeredCache(l2_ttl=30)
+    with patch.object(cache.l2, "set", AsyncMock()):
+        await cache.set("item", 42)
+    assert cache.l1._cache["item"]["expires_at"] is not None
+
+
+def test_stats_report_only_redis_endpoint():
+    pytest.importorskip("redis")
+    cache = LayeredCache(l2_url="rediss://example:sample@localhost:6379/4?label=test")
+    assert cache.l2.get_stats()["redis_url"] == "rediss://localhost:6379"
+    assert "sample" not in str(cache.get_stats())

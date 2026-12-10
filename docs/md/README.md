@@ -8,8 +8,9 @@ This directory holds detailed how-to and reference documentation. For higher-lev
 - [ROADMAP.md](../../ROADMAP.md) — forward direction and known gaps
 - [AGENTS.md](../../AGENTS.md) — agent maintenance guide
 - [CHANGELOG.md](../../CHANGELOG.md) — release history
+- [Code review](../../AUDIT.md) — prioritized 0.2.10 findings, verification and historical audit
 
-The documents below answer *how* to use each subsystem. Every link resolves; entries marked were added since the previous index revision.
+The documents below answer *how* to use each subsystem.
 
 ---
 
@@ -73,7 +74,7 @@ The documents below answer *how* to use each subsystem. Every link resolves; ent
 | [PostgreSQL Guide](postgres-guide.md) | Connection setup, native transactions, tenant scope, pooling and vector support. |
 | [Transactions](transactions.md) | Shared transaction reads, backend support, commit/rollback and cache isolation. |
 | [Cursor Pagination](cursor-pagination.md) | Deterministic ID/keyset pages, continuation and iterator semantics. |
-| [File Storage Architecture](file-storage-architecture.md) | Storage interface, security layer, version model. |
+| [File Storage Architecture](file-storage-architecture.md) | Historical design, including proposed interfaces. |
 | [File Storage Usage](file-storage-usage.md) | Upload, list, download, versioning. |
 | [Caching](caching.md) | Memory / Redis / layered caches; read-through DB wrapper. |
 | [Text Normalization](text-normalization.md) | Unicode → ASCII normalization for query stability. |

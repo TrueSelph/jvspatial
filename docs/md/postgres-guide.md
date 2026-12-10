@@ -417,7 +417,9 @@ Nonunique model, pagination and vector-index declarations cannot build indexes.
 Unique declarations call read-only `verify_index_spec`, checking valid/ready state
 and the persisted definition hash before caching verification on that adapter.
 Missing relations, required integrity, vector columns, RLS/projection provisioning
-raise `ManagedSchemaError`. Vector column verification does not build ANN indexes.
+raise `ManagedSchemaError`. A managed serving adapter also rejects attempts to
+drop deprecated indexes. Apply reviewed removals through the maintenance role.
+Vector column verification does not build ANN indexes.
 
 Configure the applied-index catalog using the constructor or environment:
 

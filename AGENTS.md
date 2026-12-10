@@ -80,6 +80,10 @@ Raw FastAPI routes may defer authentication to FastAPI only when they declare an
 
 In-memory `$regex` evaluation has a per-candidate timeout. Preserve that bound when changing query backends or operators; input length limits alone do not prevent backtracking. Webhook requests with idempotency keys must claim a durable record before handler execution and persist an outcome before success is returned. A pending claim needs reconciliation before a new attempt.
 
+OAuth refresh rotation and revocation compete for the same durable successor
+slot. A stale predecessor must never issue another refresh credential, even if
+the previous request stopped before updating its active flag.
+
 ### 9. OAuth signing key custody
 
 OAuth hosts in production must set `JVSPATIAL_OAUTH_KEY_ENCRYPTION_KEY` from a secret manager. With `JVSPATIAL_ENVIRONMENT=production`, the keystore refuses to load or create a key without it. The keystore persists encrypted private keys, migrates legacy plaintext keys on read, and fails closed if an encrypted key cannot be decrypted. Keep the same key across workers and restarts; follow [security-operational-notes.md](docs/md/security-operational-notes.md#oauth-signing-key-custody) for backups and rotation.
@@ -91,6 +95,11 @@ OAuth hosts in production must set `JVSPATIAL_OAUTH_KEY_ENCRYPTION_KEY` from a s
 ### 11. Cross-context persistence
 
 The in-memory matcher and PostgreSQL pushdown treat both missing and JSON `null` as absent for `$exists`; MongoDB retains its native field-presence semantics. `graph_transaction` isolates request identity state, never returns outer-context cached entities inside a transaction, and invalidates touched entities in the parent cache after commit or rollback. Native transaction handles retain the shared read contract on their own connection/session; unsupported backends must continue to fail capability checks. Index setup must be scoped to the database instance so one store cannot suppress another store's indexes. Preserve these contracts when changing query translation, caches, or transactions.
+
+PostgreSQL record reads must reach current database policy at every cache layer,
+including request identity maps and bulk paths. A transaction opened through
+a caching wrapper invalidates the wrapper on completion. Shared entity cache
+values must be bound to the reader's context after hydration.
 
 Composite keyset continuation includes every sort value and direction plus ID. Never apply LIMIT before residual filtering or unsupported ordering. A configured fallback scan budget raises on exhaustion rather than returning a partial result. Bulk cache entries require confirmed outcomes; ambiguous writes are invalidated. Preserve JSON path locks/atomic durability and streaming handle cleanup on cancellation.
 

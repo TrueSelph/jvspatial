@@ -1,11 +1,6 @@
 # Multi-tenant Row-Level Security (Postgres)
 
-`PostgresDB` supports per-tenant data isolation using PostgreSQL Row-Level
-Security. The policy is enforced **in the database**, so a misconfigured
-query or a SQL-injection vulnerability in application code cannot leak rows
-across tenants. This is the cleanest path to multi-tenant SaaS on jvspatial
-and a load-bearing isolation primitive for any multi-tenant platform built
-on it.
+PostgreSQL enforces row-level security (RLS) on SQL executed by a role subject to the policy. The application authenticates the caller and chooses an authorized tenant. A response served from an application cache never reaches PostgreSQL.
 
 ## How it works
 
@@ -27,34 +22,23 @@ from jvspatial import create_database
 
 db = create_database("postgres", dsn="postgresql://app:pw@host/dbname")
 
-# At app startup, enable RLS on every multi-tenant collection.
-await db.enable_rls("user")
+# Run with a provisioning role before serving requests.
 await db.enable_rls("project")
-await db.enable_rls("document")
 ```
 
-`enable_rls` is idempotent — re-running on a collection with an existing
-policy drops and recreates it (so policy edits land cleanly).
+Enable the policy on each physical collection containing tenant data. Entity models normally share collections such as `object`, `node` and `edge`. Reapplying `enable_rls` replaces its named policy. Managed mode requires a separate provisioning adapter.
 
 ## Per-request scoping
 
 Wrap each request's database work in `db.tenant(...)`:
 
 ```python
-async def handle_request(request, db):
-    tenant_id = request.headers["X-Tenant-Id"]
-    async with db.tenant(tenant_id):
-        users = await User.find()       # only this tenant's users
-        await Document.create(...)      # tenant_id is stamped automatically
+async def list_projects(db, authorized_tenant_id):
+    async with db.tenant(authorized_tenant_id):
+        return await db.find("project", {})
 ```
 
-Every `PostgresDB` read and write runs on a tenant-scoped connection inside
-the block: `get` / `find` / `count`, `save` / `bulk_save_detailed` (the COPY
-path), `find_one_and_update` / `find_one_and_delete`, the graph pushdowns
-(`find_connected_nodes`, `count_connected_nodes`, `find_connected_nodes_bulk`)
-and `traverse`. RLS applies per table, so a neighbour join sees only the
-edges *and* the nodes the tenant may read: another tenant's edge that points
-at a shared node id stays invisible.
+Derive `authorized_tenant_id` from the authenticated caller's verified membership. PostgreSQL reads bypass the database read-through cache, GraphContext entity cache and request identity map, including inside graph transactions. Each lookup therefore uses the current connection, role and tenant policy. Application-managed result caches remain the host’s responsibility.
 
 The tenant scope uses `contextvars`, so:
 
@@ -99,9 +83,7 @@ The schema-bootstrap step (CREATE TABLE / CREATE INDEX / CREATE EXTENSION)
 *can* run as a privileged role at deploy time; the **runtime app** must
 authenticate as the unprivileged role.
 
-This is enforced as a hard requirement — without it, RLS provides zero
-protection. Treat connecting as a non-superuser the same way you treat HTTPS:
-non-negotiable for production.
+Verify the privileges of the actual runtime role. The adapter accepts the credentials supplied by the host.
 
 ## `tenant_required=False` (single-tenant migration)
 
@@ -125,8 +107,9 @@ once all rows are tenant-tagged.
 
 ## Insertion behavior
 
-When `db.tenant(tid)` is active, `save()` writes the GUC's tenant_id into the
-row, so callers don't need to set `tenant_id` explicitly:
+When a record omits `tenant_id`, inserts, updates and bulk saves use the
+tenant setting on the connection that writes the row. A transaction handle
+uses its opening tenant for its entire lifetime. For example,
 
 ```python
 async with db.tenant("acme"):
@@ -141,39 +124,11 @@ policy` error.
 
 ## Testing your tenant boundary
 
-Write the malicious-caller test:
-
-```python
-async def test_tenant_a_cannot_read_tenant_b(db):
-    async with db.tenant("tenant_a"):
-        await User.create(name="alice")
-
-    async with db.tenant("tenant_b"):
-        await User.create(name="bob")
-
-    # Try to read alice from tenant_b's scope — even with crafted filters.
-    async with db.tenant("tenant_b"):
-        sneaky = await User.find({"context.name": "alice"})
-        assert sneaky == []
-        sneaky = await User.find({"$or": [{"context.name": "alice"}]})
-        assert sneaky == []
-        # And no raw id lookup either.
-        assert await db.get("user", "<alice_id>") is None
-```
-
-The jvspatial test suite includes this exact pattern in
-`tests/db/test_postgres_integration.py::TestPostgresRLS`.
+The integration tests provision a separate runtime role and exercise tenant visibility against PostgreSQL. See [the PostgreSQL integration tests](../../tests/db/test_postgres_integration.py).
 
 ## Performance
 
-RLS adds:
-
-- One `BEGIN` + one `SET LOCAL` per checkout when `db.tenant(...)` is active.
-- One small predicate to every `WHERE` clause (`tenant_id = ...`).
-
-The `<collection>_tenant_idx` partial index keeps the predicate cheap. In
-microbenchmarks the overhead is <5% for typical record sizes and dominates
-nothing past 10K row collections.
+Each scoped connection checkout opens a transaction and sets the tenant before executing the operation. Measure this cost on representative queries with the runtime role and tenant policy active.
 
 ## When to use vs not
 

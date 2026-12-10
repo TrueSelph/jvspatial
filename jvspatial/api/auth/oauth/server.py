@@ -39,7 +39,11 @@ from jvspatial.api.auth.oauth import refresh_store
 from jvspatial.api.auth.oauth.bridge import call_async, run_sync_with_async_bridge
 from jvspatial.api.auth.oauth.client_adapter import OAuthClientAdapter
 from jvspatial.api.auth.oauth.dcr import JvSpatialClientRegistrationEndpoint
-from jvspatial.api.auth.oauth.models import AuthorizationCode, OAuthClient
+from jvspatial.api.auth.oauth.models import (
+    AuthorizationCode,
+    OAuthClient,
+    OAuthRefreshToken,
+)
 from jvspatial.api.auth.oauth.requests import StarletteOAuth2Request
 from jvspatial.api.auth.oauth.revocation import JvSpatialRevocationEndpoint
 
@@ -97,18 +101,18 @@ async def _persist_refresh(
     scope: str,
     resource: Optional[str],
     ttl_days: int,
-    family_id: str = "",
+    predecessor: Optional[OAuthRefreshToken] = None,
 ) -> None:
     """Async shim that persists a refresh token via :mod:`refresh_store`.
 
     ``call_async`` passes only positional args, so all parameters here are
     positional even though ``mint_refresh_token`` is keyword-only.
-    ``family_id`` is inherited from the old token on rotation (passed from
-    ``save_token`` via the request's ``_oauth_family_id`` sentinel), or a fresh
-    UUID hex when minting the first token of a new grant.
+    Initial grants get a new family. Rotations claim their predecessor's
+    sole successor slot and inherit its family.
     """
-    if not family_id:
-        family_id = uuid.uuid4().hex
+    family_id = (
+        (predecessor.family_id or predecessor.id) if predecessor else uuid.uuid4().hex
+    )
     await refresh_store.mint_refresh_token(
         token=token_str,
         user_id=user_id,
@@ -117,6 +121,7 @@ async def _persist_refresh(
         resource=resource,
         expires_at=datetime.now(timezone.utc) + timedelta(days=ttl_days),
         family_id=family_id,
+        predecessor=predecessor,
     )
 
 
@@ -591,15 +596,17 @@ class JvSpatialAuthorizationServer(AuthorizationServer):
         produced by :meth:`JvSpatialAuthCodeGrant.authenticate_user`, so
         ``_grant_user_id`` reliably extracts the subject identifier.
 
-        **Family threading (reuse detection):** :meth:`JvSpatialRefreshTokenGrant
-        .authenticate_refresh_token` stashes the old token's ``family_id`` on
-        ``request._oauth_family_id`` before this method runs.  That value is
-        forwarded to ``_persist_refresh`` so the new (rotated) token inherits
-        the same family.  On the auth-code path no sentinel is set, so
-        ``_persist_refresh`` generates a fresh ``uuid4().hex`` family_id.
+        The refresh grant attaches its validated predecessor to the request so
+        persistence can atomically claim the sole successor slot.
         """
+        credential = getattr(request, "refresh_token", None)
+        predecessor = (
+            credential.record if isinstance(credential, _RefreshCredential) else None
+        )
         rt = token.get("refresh_token")
         if not rt:
+            if predecessor is not None:
+                raise InvalidGrantError("Refresh exchange requires a successor")
             return
         user_id = _grant_user_id(getattr(request, "user", None))
         client_id: str = ""
@@ -607,18 +614,19 @@ class JvSpatialAuthorizationServer(AuthorizationServer):
         if client is not None:
             client_id = client.get_client_id()
         scope: str = token.get("scope", "")
-        # Inherit the rotation family if set by authenticate_refresh_token.
-        family_id: str = getattr(request, "_oauth_family_id", "") or ""
-        call_async(
-            _persist_refresh,
-            rt,
-            user_id,
-            client_id,
-            scope,
-            self._resource,
-            DEFAULT_REFRESH_TOKEN_TTL_DAYS,
-            family_id,
-        )
+        try:
+            call_async(
+                _persist_refresh,
+                rt,
+                user_id,
+                client_id,
+                scope,
+                self._resource,
+                DEFAULT_REFRESH_TOKEN_TTL_DAYS,
+                predecessor,
+            )
+        except refresh_store.RefreshAlreadyConsumed:
+            raise InvalidGrantError() from None
 
     def send_signal(self, name: str, *args: Any, **kwargs: Any) -> None:
         """No-op signal sink (no framework signal system is wired here)."""
@@ -743,7 +751,7 @@ class _RefreshCredential:
     * ``get_scope() -> str``
 
     ``is_expired`` / ``is_revoked`` are NOT called by the 1.7.2 validate path
-    — ``find_active`` already filters on those before this object is built.
+    — the grant checks both when authenticating the credential.
     ``authenticate_user`` and ``revoke_old_credential`` receive this same object.
     """
 
@@ -766,11 +774,11 @@ class _RefreshCredential:
     # --- convenience attributes (not called by authlib 1.7.2 validate path) ---
 
     def is_expired(self) -> bool:
-        """``find_active`` already filters expired tokens; always False here."""
-        return False
+        """Return whether the stored UTC expiry has passed."""
+        return refresh_store.is_expired(self.record)
 
     def is_revoked(self) -> bool:
-        """``find_active`` only returns active records; always False here."""
+        """Return the persisted or derived revocation state."""
         return not self.record.is_active
 
 
@@ -794,35 +802,17 @@ class JvSpatialRefreshTokenGrant(RefreshTokenGrant):
     def authenticate_refresh_token(
         self, refresh_token: str
     ) -> Optional[_RefreshCredential]:
-        """Look up the active, unexpired token record; return ``None`` on miss/revoke.
-
-        Authlib passes the *plaintext* ``refresh_token`` string from the form.
-        :func:`refresh_store.find_active` hashes it internally before querying.
-
-        **Reuse detection (OAuth 2.1 §rotation family kill):**
-        If ``find_active`` returns nothing but ``find_any`` returns a record that
-        is already inactive (``is_active=False``), this is a replay of a rotated
-        or revoked token — a potential compromise signal.  The entire rotation
-        family is immediately revoked via :func:`refresh_store.revoke_family` and
-        ``None`` is returned to reject the request.
-
-        **Family threading:** on a VALID token, the record's ``family_id`` is
-        stashed on ``self.request._oauth_family_id`` so :meth:`~JvSpatialAuthorizationServer
-        .save_token` can forward it when minting the rotated replacement.
-        """
-        rec = call_async(refresh_store.find_active, refresh_token)
-        if rec is not None:
-            # Happy path: stash family_id so save_token inherits it.
-            self.request._oauth_family_id = rec.family_id  # type: ignore[attr-defined]
-            return _RefreshCredential(rec)
-
-        # Token not active — check if it ever existed (replay detection).
-        revoked = call_async(refresh_store.find_any, refresh_token)
-        if revoked is not None and not revoked.is_active:
-            # Rotated/revoked token replayed → kill the whole family.
-            call_async(refresh_store.revoke_family, revoked.family_id)
-
-        return None
+        """Return an unexpired credential or revoke a reused token's family."""
+        rec = call_async(refresh_store.find_any, refresh_token)
+        if rec is None:
+            return None
+        credential = _RefreshCredential(rec)
+        if not credential.check_client(self.request.client):
+            return None
+        if not rec.is_active:
+            call_async(refresh_store.revoke_family, rec.family_id, rec)
+            return None
+        return None if credential.is_expired() else credential
 
     def authenticate_user(self, credential: _RefreshCredential) -> _GrantUser:
         """Return the resource owner stored in the credential.
@@ -839,7 +829,7 @@ class JvSpatialRefreshTokenGrant(RefreshTokenGrant):
         ``credential`` is the same :class:`_RefreshCredential` object produced
         by :meth:`authenticate_refresh_token`.
         """
-        call_async(refresh_store.revoke, credential.record)
+        call_async(refresh_store.mark_inactive, credential.record)
 
 
 def build_authorization_server(

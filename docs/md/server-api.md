@@ -397,11 +397,11 @@ my_walkers/
 
 ```python
 # my_walkers/walkers.py
-from jvspatial.api import register_walker_to_default
+from jvspatial.api import endpoint
 from jvspatial.api.decorators import EndpointField
 from jvspatial.core import Walker, Root, on_visit
 
-@register_walker_to_default("/my-package/process")
+@endpoint("/my-package/process", methods=["POST"])
 class MyPackageWalker(Walker):
     """Walker from installable package."""
 
@@ -413,11 +413,11 @@ class MyPackageWalker(Walker):
     @on_visit(Root)
     async def process_data(self, here):
         # Package-specific processing logic
-        self.response = {
+        await self.report({
             "processed": self.input_data.upper(),
             "package": "my_walkers",
             "version": "1.0.0"
-        }
+        })
 ```
 
 ```python

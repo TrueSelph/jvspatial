@@ -117,10 +117,11 @@ class TestCleanupOrphanTmpFiles:
     """cleanup_orphan_tmp_files reaps stale *.jvtmp files."""
 
     def test_removes_orphans(self, tmp_path: Path) -> None:
+        pytest.importorskip("fcntl")
         good = tmp_path / "good.json"
         good.write_bytes(b"keep me")
-        orphan_a = tmp_path / f"x.json.123.deadbeef{TMP_SUFFIX}"
-        orphan_b = tmp_path / "nested" / f"y.json.99.f00d{TMP_SUFFIX}"
+        orphan_a = tmp_path / f"x.json.123.locked.deadbeef0000{TMP_SUFFIX}"
+        orphan_b = tmp_path / "nested" / f"y.json.99.locked.f00d00000000{TMP_SUFFIX}"
         orphan_b.parent.mkdir(parents=True, exist_ok=True)
         orphan_a.write_bytes(b"")
         orphan_b.write_bytes(b"")
@@ -146,3 +147,30 @@ class TestCleanupOrphanTmpFiles:
         nonexistent = tmp_path / "does_not_exist"
         removed = cleanup_orphan_tmp_files([nonexistent])
         assert removed == 0
+
+
+def test_orphan_sweep_leaves_another_live_process_file(tmp_path: Path):
+    import os
+
+    from jvspatial.db._atomic import cleanup_orphan_tmp_files
+
+    temporary = tmp_path / f"record.json.{os.getppid()}.001122334455.jvtmp"
+    temporary.write_bytes(b"writing")
+    assert cleanup_orphan_tmp_files([tmp_path]) == 0
+    assert temporary.exists()
+
+
+def test_sweep_skips_directory_with_active_writer(tmp_path: Path):
+    fcntl = pytest.importorskip("fcntl")
+    import os
+
+    temporary = tmp_path / "record.json.1.locked.001122334455.jvtmp"
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        temporary.write_bytes(b"writing")
+        assert cleanup_orphan_tmp_files([tmp_path]) == 0
+        assert temporary.exists()
+    finally:
+        os.close(fd)
+    assert cleanup_orphan_tmp_files([tmp_path]) == 1

@@ -2,22 +2,27 @@ r"""Simplified JSON-based database implementation.
 
 Durability semantics
 --------------------
-``JsonDB`` writes one record per file. Every write goes through
-:func:`jvspatial.db._atomic.atomic_write_bytes` which performs
-``write tmp -> fsync -> rename -> fsync(dir)``. As a result, a process
+``JsonDB`` writes one record per file. It flushes a temporary file, publishes
+it with an atomic rename (or an exclusive hard link for conditional inserts),
+and syncs the directory on supported persistent filesystems. As a result, a process
 crash, kernel panic, or power loss will never leave a partially written
 record on disk -- readers always see either the previous fully-formed
 record or the new fully-formed record.
 
 Concurrency model
 -----------------
-Writes are serialized **per record path** by a
+Within each adapter, writes are serialized **per record path** by a
 :class:`~jvspatial.db._path_locks.PathLockManager`. Concurrent writes to
 different files run in parallel; concurrent writes to the *same* file
 serialize. The locks are ``threading.Lock`` instances so that side-thread
 callers (e.g. ``DBLogHandler``'s serverless path that uses
 ``asyncio.run`` in a worker thread) work the same as event-loop-thread
 callers.
+
+Across adapters and processes, insert-if-absent publishes a fully flushed file
+with an exclusive hard link, requiring a filesystem with hard-link support.
+Startup cleanup reclaims identifiable orphans only on filesystems with advisory
+directory locks. Older or unidentifiable temporary files remain untouched.
 
 Reads are unlocked: a reader either observes the completed previous
 write (atomic rename guarantees this) or the completed new write.
@@ -30,7 +35,11 @@ import threading
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
-from jvspatial.db._atomic import atomic_write_bytes, cleanup_orphan_tmp_files
+from jvspatial.db._atomic import (
+    atomic_create_bytes,
+    atomic_write_bytes,
+    cleanup_orphan_tmp_files,
+)
 from jvspatial.db._path_locks import PathLockManager
 from jvspatial.db.database import (
     BulkSaveResult,
@@ -85,6 +94,7 @@ class JsonDB(Database):
             base_path: Base directory for JSON files
         """
         self.base_path = Path(base_path).resolve()
+        self._entity_cache_identity = ("json", str(self.base_path))
         self._warned_non_tmp_serverless = False
         # Per-path locks: writes to different files run concurrently, writes
         # to the same file serialize. Locks are threading.Lock so they're
@@ -288,22 +298,23 @@ class JsonDB(Database):
         def _sync_insert_if_absent() -> InsertIfAbsentResult:
             record_path = self._get_record_path(collection, record_id)
             with self._path_locks.lock(str(record_path)):
-                if record_path.exists():
-                    try:
-                        with open(record_path, "rb") as f:
-                            existing = _loads(f.read())
-                    except (ValueError, OSError):
-                        existing = None
-                    if existing is None:
-                        from jvspatial.db.database import DatabaseError
+                if not record_path.exists() and atomic_create_bytes(
+                    record_path, _dumps(payload)
+                ):
+                    return InsertIfAbsentResult(record=payload, created=True)
+                try:
+                    with record_path.open("rb") as f:
+                        existing = _loads(f.read())
+                    if not isinstance(existing, dict):
+                        raise ValueError("Expected a record object")
+                except (ValueError, OSError) as exc:
+                    from jvspatial.db.database import DatabaseError
 
-                        raise DatabaseError(
-                            "insert_if_absent found an unreadable existing "
-                            f"file for id={record_id!r}"
-                        )
-                    return InsertIfAbsentResult(record=existing, created=False)
-                atomic_write_bytes(record_path, _dumps(payload))
-                return InsertIfAbsentResult(record=payload, created=True)
+                    raise DatabaseError(
+                        "insert_if_absent found an unreadable existing "
+                        f"file for id={record_id!r}"
+                    ) from exc
+                return InsertIfAbsentResult(record=existing, created=False)
 
         return await asyncio.to_thread(_sync_insert_if_absent)
 

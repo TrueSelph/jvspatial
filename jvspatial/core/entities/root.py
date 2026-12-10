@@ -49,34 +49,39 @@ class Root(Node):
         Returns:
             Root instance
         """
-        async with cls._loop_lock():
-            id = "n.Root.root"
-            from ..context import get_default_context
+        from ..context import get_default_context
 
-            context = get_default_context()
-            node_data = await context.database.get("node", id)
-            if node_data:
-                context_data = node_data.get("context", {})
-                if not isinstance(context_data, dict):
-                    context_data = {}
+        context = get_default_context()
+        root_id = "n.Root.root"
+        stored = await context.database.get("node", root_id)
+        if stored is None:
+            candidate = cls()
+            candidate._graph_context = context
+            insert = getattr(context.database, "insert_if_absent", None)
+            if insert is not None:
+                await context.ensure_indexes(cls)
+                collection, record = await context._prepare_save(candidate)
+                try:
+                    outcome = await insert(collection, record)
+                except NotImplementedError:
+                    # Custom adapters predating conditional inserts retain their
+                    # single-process creation path.
+                    pass
+                else:
+                    if outcome.created:
+                        await context._add_to_cache(root_id, candidate, outcome.record)
+                        return candidate
+                    stored = outcome.record
+            if stored is None:
+                async with cls._loop_lock():
+                    stored = await context.database.get("node", root_id)
+                    if stored is None:
+                        return await candidate.save()
 
-                # Ensure we have a valid ID
-                node_id = node_data.get("id", id)
-                if node_id != "n.Root.root":
-                    node_id = "n.Root.root"
-
-                root = cls(id=node_id, **context_data)
-                root._graph_context = context
-                return root
-
-            # Create new Root node if not found
-            node = cls(id=id, _visitor_ref=None)
-            node._graph_context = context
-            await node.save()
-            existing = await context.database.get("node", id)
-            if existing and existing.get("id") != node.id:
-                raise RuntimeError("Root node singleton violation detected")
-            return node
+        fields = stored.get("context")
+        root = cls(**fields) if isinstance(fields, dict) else cls()
+        root._graph_context = context
+        return root
 
     @override
     @classmethod
@@ -105,5 +110,5 @@ class Root(Node):
         """
         # Ensure ID is always the fixed value
         if self.id != "n.Root.root":
-            object.__setattr__(self, "id", "n.Root.root")
+            self.id = "n.Root.root"
         return await super().save()

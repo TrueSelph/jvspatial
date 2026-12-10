@@ -23,7 +23,7 @@ For most applications, jvspatial automatically manages GraphContext with sensibl
 
 ```python
 import asyncio
-from jvspatial.core.entities import Node, Walker, on_visit
+from jvspatial.core import Node, Walker, on_visit
 
 class Person(Node):
     name: str
@@ -627,9 +627,9 @@ ctx = GraphContext(database=create_database("json", base_path="./data"))
 #### 2. Entity Not Found
 ```python
 # Check if entity was created with correct context
-user = await ctx.get_node(User, user_id)
+user = await ctx.get(User, user_id)
 if user is None:
-    # Entity doesn't exist or wrong context
+    print("User missing from this context")
 ```
 
 #### 3. Test Database Pollution

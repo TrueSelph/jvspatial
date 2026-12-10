@@ -7,7 +7,10 @@ must implement, ensuring consistent behavior across different backends
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, AsyncIterator, Dict, List, Optional
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional, Union
+
+from ..exceptions import PathTraversalError
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,20 @@ class FileStorageInterface(ABC):
         ...         pass
     """
 
+    @staticmethod
+    def _validate_version(version: str) -> str:
+        if (
+            not isinstance(version, str)
+            or not version
+            or version in (".", "..")
+            or "/" in version
+            or "\\" in version
+            or "\x00" in version
+            or Path(version).is_absolute()
+        ):
+            raise PathTraversalError("Invalid version identifier", path=str(version))
+        return version
+
     @abstractmethod
     async def create_version(
         self,
@@ -46,7 +63,7 @@ class FileStorageInterface(ABC):
         content: bytes,
         version: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
-    ) -> str:
+    ) -> Union[str, Dict[str, Any]]:
         """Create a new version of a file.
 
         Args:
@@ -56,12 +73,14 @@ class FileStorageInterface(ABC):
             metadata: Optional metadata for the version
 
         Returns:
-            Version identifier
+            Version identifier (S3) or a metadata dictionary with version_id (local)
         """
         pass
 
     @abstractmethod
-    async def get_version(self, file_path: str, version: str) -> bytes:
+    async def get_version(
+        self, file_path: str, version: str
+    ) -> Optional[Union[bytes, Dict[str, Any]]]:
         """Retrieve a specific version of a file.
 
         Args:
@@ -69,7 +88,7 @@ class FileStorageInterface(ABC):
             version: Version identifier
 
         Returns:
-            File content for the specified version
+            Bytes (S3) or a local metadata dictionary containing content
         """
         pass
 
@@ -98,16 +117,19 @@ class FileStorageInterface(ABC):
         """
         pass
 
+    async def get_latest_version_id(self, file_path: str) -> Optional[str]:
+        """Return the latest version ID, or None when no version exists."""
+        versions = await self.list_versions(file_path)
+        if not versions:
+            return None
+        latest = max(versions, key=lambda v: (v["created_at"], v["version_id"]))
+        return str(latest["version_id"])
+
     @abstractmethod
-    async def get_latest_version(self, file_path: str) -> Optional[str]:
-        """Get the latest version identifier for a file.
-
-        Args:
-            file_path: Path to the file
-
-        Returns:
-            Latest version identifier, or None if no versions exist
-        """
+    async def get_latest_version(
+        self, file_path: str
+    ) -> Optional[Union[str, bytes, Dict[str, Any]]]:
+        """Legacy provider result. Use get_latest_version_id for a portable ID."""
         pass
 
     @abstractmethod
@@ -318,7 +340,7 @@ class FileStorageInterface(ABC):
         pass
 
     @abstractmethod
-    async def serve_file(self, file_path: str) -> AsyncIterator[bytes]:
+    def serve_file(self, file_path: str) -> AsyncIterator[bytes]:
         """Serve file for HTTP response.
 
         Similar to stream_file() but optimized for HTTP serving.
