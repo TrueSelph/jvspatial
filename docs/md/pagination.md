@@ -17,7 +17,8 @@ Pagination in jvspatial operates at the database level, ensuring optimal perform
 ### Simple Object Pagination
 
 ```python
-from jvspatial.core import paginate_objects, City
+from jvspatial.core import paginate_objects
+from myapp.models import City  # Application-defined entity
 
 # Get first page of cities (default: 20 per page)
 cities = await paginate_objects(City)
@@ -30,7 +31,8 @@ cities_page_2 = await paginate_objects(City, page=2, page_size=50)
 ### Field-Based Pagination
 
 ```python
-from jvspatial.core import paginate_by_field, City
+from jvspatial.core import paginate_by_field
+from myapp.models import City  # Application-defined entity
 
 # Paginate cities ordered by population (largest first)
 populous_cities = await paginate_by_field(
@@ -44,7 +46,8 @@ populous_cities = await paginate_by_field(
 ### Advanced Pagination with Filters
 
 ```python
-from jvspatial.core import ObjectPager, City
+from jvspatial.core import ObjectPager
+from myapp.models import City  # Application-defined entity
 
 # Create pager with custom filters
 pager = ObjectPager(
@@ -159,7 +162,8 @@ async def paginate_objects(
 **Example Usage:**
 
 ```python
-from jvspatial.core import paginate_objects, Person
+from jvspatial.core import paginate_objects
+from myapp.models import Person  # Application-defined entity
 
 # Basic pagination
 people = await paginate_objects(Person, page=1, page_size=50)
@@ -191,7 +195,8 @@ async def paginate_by_field(
 **Example Usage:**
 
 ```python
-from jvspatial.core import paginate_by_field, Product
+from jvspatial.core import paginate_by_field
+from myapp.models import Product  # Application-defined entity
 
 # Get products ordered by price (lowest first)
 cheap_products = await paginate_by_field(
@@ -218,7 +223,8 @@ top_electronics = await paginate_by_field(
 Process large graphs efficiently by combining pagination with async processing:
 
 ```python
-from jvspatial.core import ObjectPager, User
+from jvspatial.core import ObjectPager
+from myapp.models import User  # Application-defined entity
 import asyncio
 
 async def process_all_users():
@@ -249,7 +255,8 @@ async def process_user(user):
 Use database-level filters for efficient queries:
 
 ```python
-from jvspatial.core import ObjectPager, Order
+from jvspatial.core import ObjectPager
+from myapp.models import Order  # Application-defined entity
 
 # Complex filter example
 pager = ObjectPager(
@@ -273,7 +280,8 @@ important_orders = await pager.get_page()
 Combine pagination with walker traversal for large graphs:
 
 ```python
-from jvspatial.core import ObjectPager, Walker, on_visit, City
+from jvspatial.core import ObjectPager, Walker, on_visit
+from myapp.models import City  # Application-defined entity
 
 class CityAnalyzer(Walker):
     """Analyzes cities in paginated batches."""
@@ -313,7 +321,8 @@ Export large datasets efficiently:
 
 ```python
 import json
-from jvspatial.core import ObjectPager, Customer
+from jvspatial.core import ObjectPager
+from myapp.models import Customer  # Application-defined entity
 
 async def export_customers_to_json(filename: str):
     """Export all customers to JSON file."""
@@ -387,7 +396,8 @@ Monitor memory usage in long-running pagination:
 
 ```python
 import gc
-from jvspatial.core import ObjectPager, LargeDataNode
+from jvspatial.core import ObjectPager
+from myapp.models import LargeDataNode  # Application-defined entity
 
 async def process_large_dataset():
     """Process very large dataset with memory management."""
@@ -513,7 +523,8 @@ async def paginate_with_progress(object_type, page_size=100):
 
 ```python
 from fastapi import FastAPI, Query
-from jvspatial.core import paginate_objects, Product
+from jvspatial.core import paginate_objects
+from myapp.models import Product  # Application-defined entity
 
 app = FastAPI()
 
@@ -546,7 +557,8 @@ async def get_products(
 ### With Data Processing Pipelines
 
 ```python
-from jvspatial.core import ObjectPager, Customer
+from jvspatial.core import ObjectPager
+from myapp.models import Customer  # Application-defined entity
 
 async def customer_analytics_pipeline():
     """Run analytics on all customers in batches."""

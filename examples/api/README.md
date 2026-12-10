@@ -82,7 +82,7 @@ await user.delete()
 pager = ObjectPager(UserNode, page_size=per_page)
 users = await pager.get_page(page=page)
 pagination_info = pager.to_dict()
-return {"users": [user.export() for user in users], **pagination_info}
+return {"users": [await user.export() for user in users], **pagination_info}
 ```
 
 ### 3. Response Schemas
@@ -98,19 +98,22 @@ return {"users": [user.export() for user in users], **pagination_info}
         }
     )
 )
+async def list_users():
+    users = await UserNode.find({})
+    return {"users": [await user.export() for user in users]}
 ```
 
 ### 4. Export Pattern
 ```python
 # ✅ Standard pattern
-return {"user": user.export()}  # Automatically handles transient fields
+return {"user": await user.export()}  # Automatically handles transient fields
 ```
 
 ## Documentation
 
 For detailed documentation on API implementation standards, see:
 
-- **[API Implementation Standards](../../docs/md/API_IMPLEMENTATION_STANDARDS.md)** - Comprehensive guide
+- **[Endpoint Registration Guide](../../docs/md/endpoint-registration-guide.md)** - How decorated routes are registered
 - **[Examples Documentation](../../docs/md/examples.md)** - All available examples
 - **[REST API Guide](../../docs/md/rest-api.md)** - API design patterns
 - **[Server API Guide](../../docs/md/server-api.md)** - Server configuration

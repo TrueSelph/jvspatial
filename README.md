@@ -28,7 +28,7 @@ jvspatial is an async-first Python library for building graph-based spatial appl
 Inspired by [Jaseci's](https://jaseci.org) object-spatial paradigm and leveraging Python's async capabilities, jvspatial empowers developers to model complex relationships, traverse object graphs, and implement agent-based architectures that scale with modern cloud-native concurrency requirements.
 
 **Key Design Principles:**
-- **Hierarchy**: Object → Node → Edge/Walker inheritance
+- **Hierarchy**: Node and Edge inherit from Object. Root inherits from Node. Walker handles traversal independently.
 - **Entity-Centric**: Direct database operations via entity methods
 - **Unified Decorators**: `@attribute` for entity attributes, `@endpoint` for API endpoints
 - **Automatic Context**: Server automatically provides database context to entities
@@ -39,10 +39,10 @@ Inspired by [Jaseci's](https://jaseci.org) object-spatial paradigm and leveragin
 ## Key Features
 
 ### 🎯 Inheritance Hierarchy
-- **Object**: Base class for all entities
+- **Object**: Base class for persistable entities
 - **Node**: Graph nodes with spatial data (inherits from Object)
 - **Edge**: Relationships between nodes (inherits from Object)
-- **Walker**: Graph traversal and pathfinding (inherits from Object)
+- **Walker**: Traversal agent with a visit queue and reporting hooks
 - **Root**: Singleton root node (inherits from Node)
 
 ### 🎨 Unified Decorator System
@@ -53,7 +53,7 @@ Inspired by [Jaseci's](https://jaseci.org) object-spatial paradigm and leveragin
 ### 🗄️ Entity-Centric Database Operations
 - Entity methods: `Entity.get()`, `Entity.find()`, `Entity.create()`, `entity.save()`, `entity.delete()`
 - Automatic context management
-- Support for JSON, SQLite, MongoDB, and **DynamoDB** backends
+- Support for JSON, SQLite, MongoDB, DynamoDB and PostgreSQL backends
 - Multi-database support with prime database for core persistence
 - Custom database registration for extensibility
 - Pagination with `ObjectPager`

@@ -474,9 +474,9 @@ filter, keyset and vector declarations execute no index DDL. Vector column shape
 is verified; RLS and binding-projection installation require maintenance.
 `IndexSpec` carries canonical compiler definitions, query coverage and stable
 fingerprint names. Hosts own approved catalogs and provisioning. Compatibility
-default remains `auto`. Sources: [indexes](jvspatial/db/indexes.py:1),
-[adapter](jvspatial/db/postgres.py:425),
-[keyset helper](jvspatial/db/_binary_text_keyset.py:27).
+default remains `auto`. Sources: [indexes](jvspatial/db/indexes.py#L1),
+[adapter](jvspatial/db/postgres.py#L425),
+[keyset helper](jvspatial/db/_binary_text_keyset.py#L27).
 
 The applied catalog is selected by `PostgresDB(index_catalog_table=...)`, falling
 back to `JVSPATIAL_POSTGRES_INDEX_CATALOG_TABLE` and then
@@ -929,11 +929,11 @@ All uploads pass through `path_sanitizer` then `validator`. Failures raise `Vali
 
 ### 13.2 Wrapping pattern
 
-`jvspatial/db/_cache.py` provides a read-through wrapper for `Database`. Enabled per database via `cache_get_size` parameter in `create_database(...)`. Auto-invalidates on `save` and `delete`.
+`jvspatial/db/_cache.py` provides a read-through wrapper for `Database`. Enabled per database via `cache_get_size` parameter in `create_database(...)`. A successful `save` refreshes the entry and a successful `delete` invalidates it.
 
 ### 13.3 TTL and invalidation
 
-TTL is per-cache-instance; default `None` (cache until eviction). Invalidation is event-driven: write operations on the wrapped database publish invalidation events. Cross-instance invalidation requires the Redis or layered backend.
+The database read-through wrapper defaults to a 60-second TTL and caches locally. Zero selects LRU-only retention. The wrapper updates its own entries when writes pass through it. Raw transactions and writes through another adapter can leave cached reads stale. Entity caching has separate backend and expiry settings. See [caching](docs/md/caching.md).
 
 ---
 
@@ -1012,12 +1012,12 @@ Removing constant-time comparisons in favor of `==` is a security regression.
 
 ### 15.3 Security headers
 
-`jvspatial/api/components/security_headers_middleware.py` injects:
+The [security headers middleware](jvspatial/api/middleware/manager.py#L69) sets the following response headers.
+
 - `X-Content-Type-Options: nosniff`
 - `X-Frame-Options: DENY`
-- `X-XSS-Protection: 1; mode=block`
-- `Content-Security-Policy` — strict on app routes; relaxed only on `/docs`, `/redoc`, `/openapi.json` (CDN allowed).
-- `Strict-Transport-Security` (HSTS) when HTTPS termination is configured.
+- `Content-Security-Policy` — strict on app routes; relaxed for configured docs paths and their subpaths (the defaults are `/docs`, `/redoc` and `/openapi.json`).
+- `Strict-Transport-Security` (HSTS) when `security.hsts_enabled` is enabled.
 
 ### 15.4 CORS defaults
 

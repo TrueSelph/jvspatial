@@ -57,7 +57,7 @@ People building higher-level frameworks that ship a graph model to their own use
 
 | # | Value | What it means | Where it lives |
 |---|---|---|---|
-| 1 | **Unified query DSL across backends** | One Mongo-style query syntax works against JSON, SQLite, MongoDB, and DynamoDB. Switch backends without rewriting queries. | `jvspatial/db/query.py` |
+| 1 | **Unified query DSL across backends** | One Mongo-style query syntax works across JSON, SQLite, MongoDB, DynamoDB and PostgreSQL. Backend-specific operator and ordering differences are described in SPEC §5. | `jvspatial/db/query.py` |
 | 2 | **Entity-centric API** | `Node.create()`, `Node.get()`, `node.save()` — domain code calls entity methods, never raw DB clients. | `jvspatial/core/entities/object.py` |
 | 3 | **First-class walkers** | Graph traversal is a built-in primitive with infinite-loop protection, trail tracking, and event hooks. Not a hand-rolled BFS in every handler. | `jvspatial/core/entities/walker.py` |
 | 4 | **Identity model with explicit discriminators** | Every entity carries `type_code.entity_name.uuid`. `__entity_name__` lets disjoint hierarchies coexist. | SPEC §1 |
@@ -79,10 +79,10 @@ Explicit out-of-scope statements. These represent decisions, not gaps.
 | Replace a real graph database (Neo4j, ArangoDB, Neptune) | jvspatial layers on document stores; it does not implement graph-native storage, indexes, or query planning. Use a graph DB when the workload demands it. |
 | Provide a graph traversal query language | Walkers are imperative async Python. There is no Cypher or Gremlin equivalent and no plan to add one. |
 | Synchronous API surface | The library is async-only by design. A sync wrapper would force `asyncio.run` per call and degrade performance. Callers stuck in sync contexts should run jvspatial in a worker. |
-| Distributed transactions across backends | Multi-database operations are best-effort. Only single-backend transactions are supported (and only where the backend natively supports them — MongoDB replica sets). |
+| Distributed transactions across backends | Multi-database operations are best-effort. Native transactions are available on PostgreSQL and on transaction-capable MongoDB deployments. |
 | Built-in caching strategy beyond the wrappers provided | We provide memory, redis, layered. Beyond that, callers compose their own. |
 | Schema migrations | No migration framework. Adding optional fields with defaults is forward-safe; everything else is the caller's responsibility. |
-| UI / dashboard | Graph export to DOT/Mermaid is provided. Rendering, visualization tooling, and a Web UI are downstream. |
+| UI / dashboard | The library provides DOT/Mermaid export and an optional admin graph viewer. Application dashboards belong downstream. |
 | First-party multi-tenancy primitives | Multi-tenancy is doable via context scoping but is not codified. Tenant isolation is a caller responsibility. |
 
 ---
@@ -126,7 +126,7 @@ Explicit out-of-scope statements. These represent decisions, not gaps.
 ### 6.1 Qualitative
 
 - **A caller building a new graph-backed service can get to a working CRUD endpoint in under 30 minutes**, following [docs/md/quick-start-guide.md](docs/md/quick-start-guide.md) and one of the [examples/api/](examples/api/) reference implementations, without reading any source code.
-- **A caller can switch backends (JSON → SQLite → MongoDB → DynamoDB) without rewriting queries or entities** — only configuration changes.
+- **A caller can switch backends (JSON, SQLite, MongoDB, DynamoDB and PostgreSQL) without rewriting queries or entities** — only configuration changes.
 - **A caller deploying to Lambda does not need to write Lambda-specific code**, beyond the entry adapter for their function. Defaults adapt; deferred work has a single registration point.
 - **An AI agent maintaining the library can locate the right code path from a single AGENTS.md read**, without having to crawl the docs tree.
 - **A security reviewer can audit the trust boundary by reading SPEC §15** and confirm every claim against `file:line` citations.

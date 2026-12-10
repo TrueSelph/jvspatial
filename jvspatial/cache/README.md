@@ -34,11 +34,9 @@ cache/
 
 ## Invariants
 
-- **Memory cache is per-process.** Cross-worker invalidation requires Redis or layered backend.
-- **TTL is per-cache-instance, default `None`.** Cache until eviction.
-- **DB-wrapped caches invalidate on `save` / `delete`.** No stale read after a write through the wrapped database. (`jvspatial/db/_cache.py`, internal)
-- **`bulk_save` and `find_one_and_update` refresh the cache** for affected keys; other writes invalidate.
-- **Cache is skipped in serverless mode** when wrapped via `create_database(cache_get_size=N)`. Cold-start memory does not survive invocations anyway.
+- Memory and layered L1 entries are process-local. Another worker can retain a cached value after a Redis update.
+- The DB read-through wrapper stores individual reads locally. Successful writes through that wrapper refresh or invalidate entries. Raw transaction writes can leave them stale.
+- The DB wrapper defaults to a 60-second TTL and skips cached reads in serverless mode. Entity caches have separate expiry and lifecycle rules. See [caching](../../docs/md/caching.md).
 
 ## Modification patterns
 

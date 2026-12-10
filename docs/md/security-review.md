@@ -1,5 +1,11 @@
 # jvspatial — Security Code Review
 
+## 2026-12-10 review of 0.2.10
+
+PostgreSQL applies tenant policy to database statements. The entity cache and optional database read-through cache use keys that omit the active tenant. Use direct uncached reads for authorization-sensitive records while cache isolation is addressed. See [multi-tenant RLS](multi-tenant-rls.md).
+
+Refresh-token rotation reads the active predecessor and later revokes it in a separate save. A single-winner consumption operation and atomic successor issuance are still needed. Redis cache statistics can include credentials from the configured connection URL. Omit that field from diagnostics until it is redacted at source.
+
 ## 2026-11-06 transaction ordering primitives
 
 Record locks retain the held connection's RLS/tenant scope, parameterize IDs and

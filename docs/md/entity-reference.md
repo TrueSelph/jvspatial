@@ -227,7 +227,8 @@ class ObjectPager:
 **Usage Examples:**
 
 ```python
-from jvspatial.core import ObjectPager, paginate_objects, paginate_by_field, City
+from jvspatial.core import ObjectPager, paginate_objects, paginate_by_field
+from myapp.models import City  # Application-defined entity
 
 # Simple pagination helper
 cities = await paginate_objects(City, page=1, page_size=50)

@@ -14,8 +14,9 @@ The `@endpoint` decorator with `webhook=True` works with both function-based web
 
 **For Function-Based Handlers:**
 
-**Signature:**
-```python
+**Proposed signature**
+
+```text
 @endpoint(
     path: str,
     *,
@@ -69,7 +70,7 @@ The same `@endpoint` decorator with `webhook=True` detects Walker classes automa
 
 **Example:**
 ```python
-from jvspatial.core.entities import Walker, on_visit, Node
+from jvspatial.core import Walker, on_visit, Node
 from jvspatial.api import endpoint
 
 @endpoint(

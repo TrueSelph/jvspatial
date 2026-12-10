@@ -25,11 +25,11 @@ pip install schedule>=1.2.0 psutil python-dotenv
 
 ## Quick Start
 
-### 1. Define Node Entities (Entity-Centric Pattern)
+### 1. Define Job Records (Entity-Centric Pattern)
 
 ```python
-from jvspatial.core import Node
-from jvspatial.api.scheduler import on_schedule
+from jvspatial.core import Object
+from jvspatial.api.integrations.scheduler.decorators import on_schedule
 from datetime import datetime
 from typing import Optional
 
@@ -71,7 +71,7 @@ async def cleanup_system() -> None:
             duration_seconds=(datetime.now() - start_time).total_seconds()
         )
 
-print(f"Cleanup completed: {cleanup_count} items processed")
+        print(f"Cleanup completed: {cleanup_count} items processed")
 
     except Exception as e:
         # Create error record
@@ -107,48 +107,37 @@ async def collect_metrics() -> None:
         active_jobs=active_jobs
     )
 
-print(f"Metrics: CPU {cpu_percent:.1f}%, Memory {memory.percent:.1f}%")
+    print(f"Metrics: CPU {cpu_percent:.1f}%, Memory {memory.percent:.1f}%")
 ```
 
 ### 3. Server Integration with Monitoring APIs
 
 ```python
 from jvspatial.api import Server, endpoint
-from jvspatial.api.scheduler import register_scheduled_tasks
+from jvspatial.api.integrations.scheduler.decorators import register_scheduled_tasks
 from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 
 # Load environment configuration (jvspatial pattern)
 load_dotenv()
 
-# Create server with scheduler enabled
-server = Server(
-    title="My Scheduled App",
-    description="Application with integrated scheduler",
-    version="1.0.0",
-    scheduler_enabled=True,
-    scheduler_interval=1,  # Check every second
-    scheduler_timezone="UTC",
-    # Development settings
-    debug=True,
-    docs_url="/docs",
-    redoc_url="/redoc"
-)
+from jvspatial.api.integrations.scheduler import SchedulerService
 
-# Register all decorated scheduled tasks
-if hasattr(server, 'scheduler_service') and server.scheduler_service:
-    register_scheduled_tasks(server.scheduler_service)
-print("Scheduled tasks registered")
+scheduler = SchedulerService()
+
+async def start_jobs():
+    await register_scheduled_tasks(scheduler)
+    scheduler.start()
+
+server = Server(title="My Scheduled App", on_startup=[start_jobs], on_shutdown=[scheduler.stop])
 
 # Add monitoring endpoints following jvspatial patterns
 @endpoint("/api/scheduler/status", methods=["GET"])
 async def get_scheduler_status() -> Dict[str, Any]:
     """Get scheduler status with entity-centric job statistics."""
-    if not hasattr(server, 'scheduler_service') or not server.scheduler_service:
-        return {"error": "Scheduler not available", "status": "disabled"}
 
     # Get scheduler status
-    status = server.scheduler_service.get_status()
+    status = scheduler.get_status()
 
     # Get job statistics efficiently using .count()
     total_jobs = await ScheduledJob.count()
@@ -238,7 +227,7 @@ The main decorator for scheduling functions with comprehensive configuration opt
 - `description` (str, optional): Human-readable task description
 
 **Schedule Format Examples:**
-```python
+```text
 # Time intervals
 @on_schedule("every 30 seconds")
 @on_schedule("every 5 minutes")
@@ -485,7 +474,7 @@ async def resilient_data_sync():
     start_time = datetime.now()
 
     try:
-logger.info(f"Starting data sync {sync_id}")
+        logger.info(f"Starting data sync {sync_id}")
 
         # Check for existing sync operations
         existing_sync_list = await ScheduledJob.find({
@@ -498,7 +487,7 @@ logger.info(f"Starting data sync {sync_id}")
         existing_sync = existing_sync_list[0] if existing_sync_list else None
 
         if existing_sync:
-logger.warning(f"Sync already running, skipping {sync_id}")
+            logger.warning(f"Sync already running, skipping {sync_id}")
             return
 
         # Create running job record
@@ -524,15 +513,15 @@ logger.warning(f"Sync already running, skipping {sync_id}")
             }
         )
 
-logger.info(f"Data sync {sync_id} completed successfully")
+        logger.info(f"Data sync {sync_id} completed successfully")
 
     except asyncio.TimeoutError:
-logger.error(f"Data sync {sync_id} timed out")
+        logger.error(f"Data sync {sync_id} timed out")
         await update_job_status(job_record.id, "timeout", str(e))
         raise
 
     except Exception as e:
-logger.error(f"Data sync {sync_id} failed: {str(e)}")
+        logger.error(f"Data sync {sync_id} failed: {str(e)}")
         await update_job_status(job_record.id, "failed", str(e))
 
         # Check failure patterns for circuit breaker
@@ -546,7 +535,7 @@ logger.error(f"Data sync {sync_id} failed: {str(e)}")
         })
 
         if recent_failures >= 3:
-logger.critical("Circuit breaker activated for data sync")
+            logger.critical("Circuit breaker activated for data sync")
             await create_alert(
                 "Data sync circuit breaker activated",
                 {"failure_count": recent_failures}
@@ -638,7 +627,7 @@ async def robust_task():
             {"$set": {"context.status": "completed", "context.result": result}}
         )
 
-logger.info(f"Task completed successfully")
+        logger.info(f"Task completed successfully")
 
     except Exception as e:
         # Update failure record
@@ -648,7 +637,7 @@ logger.info(f"Task completed successfully")
                 {"$set": {"context.status": "failed", "context.error_message": str(e)}}
             )
 
-logger.error(f"Task failed: {str(e)}")
+        logger.error(f"Task failed: {str(e)}")
         raise  # Re-raise for scheduler retry logic
 ```
 

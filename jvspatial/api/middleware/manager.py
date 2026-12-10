@@ -79,7 +79,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
       load blank because the strict default blocks the CDN-hosted JS/CSS.
       For production lockdown set ``JVSPATIAL_DOCS_DISABLED=1`` —
       ``AppBuilder.create_app`` then unpublishes the docs surface entirely
-      and this CSP never applies (no routes registered).
+      and the middleware still selects a policy by request path.
     - Strict-Transport-Security: max-age=31536000; includeSubDomains (if enabled)
 
     HSTS is only applied when the server configures hsts_enabled=True

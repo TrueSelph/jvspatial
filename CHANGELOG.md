@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- Refresh the JSON graph quick start, walker, storage and caching guides. Clarify PostgreSQL tenant scope, supported transactions and application-level permissions. Correct stale imports and local reference links.
+
 ## [0.2.10] - 2026-11-13
 
 ### Added

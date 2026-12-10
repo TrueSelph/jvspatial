@@ -2,7 +2,8 @@
 
 Wraps any backend with an LRU + TTL cache for ``get()`` calls. Writes
 (``save``, ``delete``, ``find_one_and_update``, ``find_one_and_delete``)
-invalidate the cached entry. ``find()`` is **not** cached: results
+refresh or invalidate this wrapper's local entries. Writes through a separate
+adapter or a transaction handle can leave entries stale. ``find()`` results
 depend on the full collection state and a stale list is much harder to
 recover from than a stale single-record read.
 

@@ -58,9 +58,9 @@ except PydanticValidationError as e:
         field = ".".join(str(loc) for loc in error.get("loc", []))
         print(f"{field}: {error.get('msg')}")
 except EntityNotFoundError as e:
-    # Handle not found error
+    print(e)
 except JVSpatialError as e:
-    # Handle any other jvspatial error
+    raise
 ```
 
 2. **Entity Not Found Handling**: `Object.get()` returns `None` if not found, doesn't raise exception
@@ -70,12 +70,13 @@ if user is None:
     raise EntityNotFoundError(
         entity_type="User",
         entity_id=user_id,
-        details={"message": "User not found"}
     )
 ```
 
 3. **Error Context**: Access error details when available
 ```python
+try:
+    await operation()
 except EntityNotFoundError as e:
     print(f"Error: {e.message}")
     print(f"Entity type: {e.entity_type}, ID: {e.entity_id}")
@@ -127,5 +128,5 @@ python examples/error_handling/walker_error_handling.py
 
 ## Related Documentation
 - [Error Handling Guide](../../docs/md/error-handling.md)
-- [Database Configuration](../../docs/md/configuration.md)
-- [Walker Patterns](../../docs/md/walker-patterns.md)
+- [Database Configuration](../../docs/md/environment-configuration.md)
+- [Walker Patterns](../../docs/md/graph-traversal.md)

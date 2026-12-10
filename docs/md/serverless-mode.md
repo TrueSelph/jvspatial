@@ -21,7 +21,7 @@
 jvspatial has **two cache layers** with different serverless behavior:
 
 1. **`CachingDatabase`** (`create_database(cache_get_size=N)`) — read-through DB wrapper. **Disabled at runtime** when `is_serverless_mode()` is true (`jvspatial/db/_cache.py`). Prefer `cache_get_size=0` in Lambda configs to avoid wrapping overhead.
-2. **`GraphContext` entity cache** (`jvspatial.cache`, including `LayeredCache` / Redis) — **not** auto-disabled in serverless. Process-local L1 is cold on every invocation; for cross-invocation warmth configure Redis via `JVSPATIAL_CACHE_TYPE=redis` and related env keys (see `docs/md/caching.md`).
+2. **GraphContext entity cache** — remains available in serverless mode. A reused process can retain local entries across warm invocations. See [caching](caching.md) for backend selection and expiry.
 
 ## Migration Notes
 

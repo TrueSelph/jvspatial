@@ -57,11 +57,13 @@ Mongo connection string and database name are **`ServerConfig.database`** fields
 
 ### Performance & Caching Configuration
 
+The backend and size settings apply to the explicit `create_default_cache()` factory. A bare `GraphContext()` uses its own memory cache. See [caching](caching.md).
+
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `JVSPATIAL_CACHE_BACKEND` | string | `memory` | `memory`, `redis`, or `layered` (case-insensitive). |
-| `JVSPATIAL_CACHE_SIZE` | integer | `1000` | Memory cache size (memory backend, or default L1 size for layered when `JVSPATIAL_L1_CACHE_SIZE` is unset). |
-| `JVSPATIAL_L1_CACHE_SIZE` | integer | `500` | L1 size for layered cache (`LayeredCache`). Do **not** use removed `JVSPATIAL_L1_SIZE`. |
+| `JVSPATIAL_CACHE_SIZE` | integer | `1000` | Memory capacity selected by `create_default_cache()`. Zero falls back to 1,000. This factory also supplies the layered L1 size. |
+| `JVSPATIAL_L1_CACHE_SIZE` | integer | `500` | L1 size for a directly constructed `LayeredCache` when no explicit size is supplied. Do **not** use removed `JVSPATIAL_L1_SIZE`. |
 | `JVSPATIAL_REDIS_URL` | string | — | Redis URL for `redis` / `layered`. If backend is `memory` **and** this is set, `create_default_cache()` upgrades to **layered** (L1 memory + L2 Redis). |
 | `JVSPATIAL_REDIS_TTL` | integer | `3600` | Default TTL (seconds) for Redis entries. |
 | `JVSPATIAL_REDIS_SERIALIZATION` | string | `json` | `json` (default) writes JSON-safe cache values and avoids pickle RCE if Redis is ever writable by an attacker. `pickle` restores the legacy format. In `json` mode, existing pickle blobs are still read. Only JSON-serializable values can be stored when using `json`. |

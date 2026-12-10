@@ -709,8 +709,8 @@ class PostgresDB(Database):
                 "global" partition — useful for migration from a
                 single-tenant deployment.
 
-        Idempotent: re-enabling RLS on a table that already has the
-        policy is a no-op. The policy can be removed (along with RLS)
+        Re-enabling RLS drops and recreates the named policy using the
+        requested tenant_required setting. The policy can be removed (along with RLS)
         via ``ALTER TABLE ... DISABLE ROW LEVEL SECURITY`` from a DB
         admin session.
 
