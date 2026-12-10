@@ -1,8 +1,10 @@
 """GraphContext for managing database dependencies."""
 
 import contextvars
+import hashlib
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from typing import (
     TYPE_CHECKING,
@@ -422,11 +424,14 @@ class GraphContext:
         # Populated only by graph_transaction to invalidate parent cache entries.
         self._transaction_cache_keys: Optional[Set[str]] = None
 
+        self._cache_store: Optional[Database] = None
+        self._cache_scope = ""
+
         # Initialize cache backend
         if cache_backend is None:
-            from jvspatial.cache import create_cache
+            from jvspatial.cache import create_default_cache
 
-            self._cache = create_cache()
+            self._cache = create_default_cache()
         else:
             self._cache = cache_backend
 
@@ -582,11 +587,32 @@ class GraphContext:
             )
         )
 
-    async def _get_from_cache(self, entity_id: str) -> Optional[Any]:
-        """Get entity from cache if available."""
+    def _entity_cache_key(self, entity_id: str) -> str:
+        """Namespace live objects by context and portable records by backing store."""
+        db = self.database
+        if db is not self._cache_store:
+            scope = uuid.uuid4().hex
+            if getattr(self._cache, "stores_entity_records", False) is True:
+                # Wrappers forward the configuration of their inner database.
+                # Use a private namespace for stores without a reliable identity
+                # (e.g. separate in-memory SQLite databases and custom adapters).
+                identity = getattr(db, "_entity_cache_identity", None)
+                if isinstance(identity, tuple):
+                    scope = hashlib.sha256(repr(identity).encode()).hexdigest()
+            self._cache_scope = scope
+            self._cache_store = db
+        return f"entity:{self._cache_scope}:{entity_id}"
+
+    async def _get_from_cache(
+        self, entity_id: str, entity_class: Type[T]
+    ) -> Optional[T]:
+        """Get an entity while preserving the backing store's read policy."""
+        if getattr(self.database, "requires_policy_reads", False) is True:
+            return None
+        key = self._entity_cache_key(entity_id)
         imap = _request_identity_map.get()
-        if imap is not None and entity_id in imap:
-            result = imap[entity_id]
+        if imap is not None and key in imap:
+            result = imap[key]
             # Identity-map entries are context-bound. A transaction replaces
             # the request map, but callers may explicitly use another context
             # while that map is active; do not return an entity attached to a
@@ -603,7 +629,14 @@ class GraphContext:
             if self._perf_monitoring_enabled and self._perf_monitor:
                 self._perf_monitor.record_cache_miss()
             return None
-        result = await self._cache.get(entity_id)
+        result = await self._cache.get(key)
+        if getattr(self._cache, "stores_entity_records", False) is True:
+            if isinstance(result, dict) and result.get("id") == entity_id:
+                result = await self._deserialize_for_get(entity_class, result)
+                if result is not None and imap is not None:
+                    imap[key] = result
+            else:
+                result = None
         # Track cache hit/miss
         if self._perf_monitoring_enabled and self._perf_monitor:
             if result is not None:
@@ -612,29 +645,49 @@ class GraphContext:
                 self._perf_monitor.record_cache_miss()
         return result
 
-    async def _add_to_cache(self, entity_id: str, entity: Any) -> None:
+    async def _add_to_cache(
+        self, entity_id: str, entity: Any, record: Dict[str, Any]
+    ) -> None:
         """Add entity to cache."""
         if self._transaction_cache_keys is not None:
             self._transaction_cache_keys.add(entity_id)
+        if getattr(self.database, "requires_policy_reads", False) is True:
+            return
+        key = self._entity_cache_key(entity_id)
         imap = _request_identity_map.get()
         if imap is not None:
-            imap[entity_id] = entity
+            imap[key] = entity
         if self._transaction_cache_keys is not None:
             return
-        await self._cache.set(entity_id, entity)
+        value = entity
+        if getattr(self._cache, "stores_entity_records", False) is True:
+            from pydantic_core import PydanticSerializationError, to_jsonable_python
+
+            try:
+                value = to_jsonable_python(record)
+            except (ValueError, PydanticSerializationError):
+                # A database-specific value may lack a portable JSON encoding.
+                await self._cache.delete(key)
+                return
+        await self._cache.set(key, value)
 
     async def _evict_from_cache(self, entity_id: str) -> None:
         """Remove an entity from request and process caches."""
         if self._transaction_cache_keys is not None:
             self._transaction_cache_keys.add(entity_id)
+        key = self._entity_cache_key(entity_id)
         imap = _request_identity_map.get()
         if imap is not None:
-            imap.pop(entity_id, None)
-        await self._cache.delete(entity_id)
+            imap.pop(key, None)
+        if getattr(self.database, "requires_policy_reads", False) is not True:
+            await self._cache.delete(key)
 
     async def clear_cache(self) -> None:
         """Clear the entity cache."""
-        await self._cache.clear()
+        if getattr(self._cache, "stores_entity_records", False) is True:
+            await self._cache.invalidate_by_pattern(self._entity_cache_key("*"))
+        else:
+            await self._cache.clear()
 
     async def get_performance_stats(self) -> Optional[Dict[str, Any]]:
         """Get performance statistics for this GraphContext instance.
@@ -706,17 +759,20 @@ class GraphContext:
         Returns:
             Created and saved entity instance
         """
-        # Check if the entity class has overridden create() method
-        # If so, delegate to it (e.g., Root.create() enforces singleton)
-        if hasattr(entity_class, "create"):
-            # Check if create() is actually overridden (not inherited from Object)
-            from .entities.object import Object
+        # A bare context historically delegates creation to the caller's active
+        # store. Preserve that behavior without pinning it across scopes.
+        if self._database is None:
+            active = _default_context_var.get() or _module_default_context
+            if active is not None and active is not self:
+                return await active.create(entity_class, **kwargs)
 
-            if entity_class.create is not Object.create:
-                # Use the overridden create() method
+        # Class-level creation can enforce invariants (e.g. Root's singleton)
+        # and may call save/flush via the ambient graph context.
+        if hasattr(entity_class, "create"):
+            async with scoped_default_context_async(self):
                 entity = await entity_class.create(**kwargs)
-                entity._graph_context = self
-                return cast(T, entity)
+            entity._graph_context = self
+            return cast(T, entity)
 
         # Default behavior: instantiate and save
         entity = entity_class(**kwargs)
@@ -735,12 +791,9 @@ class GraphContext:
             Entity instance if found, else None
         """
         # Check cache first
-        cached = await self._get_from_cache(entity_id)
+        cached = await self._get_from_cache(entity_id, entity_class)
         if cached and isinstance(cached, entity_class):
             return cast(T, cached)
-
-        # Import here to avoid circular imports
-        from .utils import find_subclass_by_name
 
         # Get type_code from model fields
         type_code = self._get_entity_type_code(entity_class)
@@ -751,68 +804,42 @@ class GraphContext:
         if not data:
             return None
 
-        # Check entity class before deserialization - ensure stored entity matches requested class
-        # This ensures class-aware get() - e.g., Agent.get() won't return an Action
-        stored_entity = data.get("entity")
-        if stored_entity:
-            # Only proceed if stored entity is the requested class or a subclass of it
-            target_class = find_subclass_by_name(entity_class, stored_entity)
-            if target_class is None:
-                # The stored entity name is not a known subclass of entity_class.
-                # There are two distinct reasons this can happen:
-                #
-                # (a) Cross-hierarchy call: the record belongs to a sibling hierarchy
-                #     that IS imported (e.g. Agent.get() called on an Action id, or
-                #     User.get() called on a Config id).
-                #     find_subclass_by_name applied to the common root (Node or Object)
-                #     would find the class, confirming the mismatch.
-                #     Correct behaviour: return None.
-                #
-                # (b) Ghost node: the record's concrete class module is simply not
-                #     imported, so __subclasses__() doesn't know about it at any level.
-                #     Correct behaviour: fall back to entity_class so that callers like
-                #     Node.get(ghost_id) get a usable base-class instance rather than
-                #     None.  The isinstance check below remains as a safety backstop.
-                #
-                # We distinguish the two by searching from the common root of the
-                # relevant hierarchy.  If the name is found there but not under
-                # entity_class, it is a cross-hierarchy call (reject).  If it is
-                # found nowhere at all, the class is unknown / unimported (fall through).
-                from .entities.node import Node as _Node
-                from .entities.object import Object as _Object
-
-                # Walk up to the appropriate hierarchy root
-                hierarchy_root: Type[_Object]
-                if issubclass(entity_class, _Node):
-                    hierarchy_root = _Node
-                elif issubclass(entity_class, _Object):
-                    hierarchy_root = _Object
-                else:
-                    hierarchy_root = entity_class
-
-                if find_subclass_by_name(hierarchy_root, stored_entity) is not None:
-                    # Class is known in the hierarchy but not under entity_class — reject
-                    return None
-                # Completely unknown (ghost / unimported): fall through to
-                # _deserialize_entity which falls back to entity_class itself
-
-        # Deserialize the entity
-        entity = await self._deserialize_entity(entity_class, data)
-
-        # Additional safety check: verify the deserialized entity is an instance of the requested class
-        if entity is not None and not isinstance(entity, entity_class):
-            return None
-
+        entity = await self._deserialize_for_get(entity_class, data)
         # Add to cache
         if entity is not None:
-            await self._add_to_cache(entity_id, entity)
+            await self._add_to_cache(entity_id, entity, data)
 
         return entity
 
+    async def _deserialize_for_get(
+        self, entity_class: Type[T], data: Dict[str, Any]
+    ) -> Optional[T]:
+        """Resolve a stored discriminator against the requested entity hierarchy."""
+        from .utils import find_subclass_by_name
+
+        stored_entity = data.get("entity")
+        if stored_entity and find_subclass_by_name(entity_class, stored_entity) is None:
+            from .entities.node import Node
+            from .entities.object import Object
+
+            # Reject known siblings. Legacy records whose concrete class has
+            # not been imported can still hydrate as the requested base class.
+            hierarchy_root: Type[Object]
+            if issubclass(entity_class, Node):
+                hierarchy_root = Node
+            elif issubclass(entity_class, Object):
+                hierarchy_root = Object
+            else:
+                hierarchy_root = entity_class
+            if find_subclass_by_name(hierarchy_root, stored_entity) is not None:
+                return None
+
+        entity = await self._deserialize_entity(entity_class, data)
+        return entity if isinstance(entity, entity_class) else None
+
     async def _remove_from_cache(self, entity_id: str) -> None:
         """Remove entity from cache."""
-        if self._cache:
-            await self._cache.delete(entity_id)
+        await self._evict_from_cache(entity_id)
 
     async def _prepare_save(self, entity):
         """Apply the same export/normalization/collection rules to every save."""
@@ -898,7 +925,8 @@ class GraphContext:
         """Save one entity with shared preparation and cache invalidation."""
         collection, record = await self._prepare_save(entity)
         await self.database.save(collection, record)
-        await self._add_to_cache(entity.id, entity)
+        entity._graph_context = self
+        await self._add_to_cache(entity.id, entity, record)
         return entity
 
     async def delete(self, entity, cascade: bool = False) -> None:
@@ -1241,9 +1269,10 @@ class GraphContext:
                     {"$inc": {f"context.{field}": amount}},
                 )
                 if result is not None:
-                    cached = await self._get_from_cache(node_id)
+                    cached = await self._get_from_cache(node_id, Node)
                     if cached and hasattr(cached, field):
                         setattr(cached, field, current + amount)
+                    await self._evict_from_cache(node_id)
                     return True
             except Exception:
                 logger.warning(
@@ -1887,11 +1916,12 @@ class GraphContext:
                     for entity, _ in chunk:
                         await self._evict_from_cache(entity.id)
                     continue
-                for entity, _ in chunk:
+                for entity, record in chunk:
                     if str(entity.id) in failed:
                         await self._evict_from_cache(entity.id)
                     else:
-                        await self._add_to_cache(entity.id, entity)
+                        entity._graph_context = self
+                        await self._add_to_cache(entity.id, entity, record)
                         saved.append(entity)
         confirmed = {id(entity) for entity in saved}
         return [entity for entity in entities if id(entity) in confirmed]
@@ -1909,54 +1939,31 @@ class GraphContext:
         if not ids:
             return []
 
-        # Check cache first
-        cached_entities = []
+        found: Dict[str, T] = {}
         uncached_ids = []
-
-        for entity_id in ids:
-            cached_entity = await self._get_from_cache(entity_id)
-            if cached_entity:
-                cached_entities.append(cached_entity)
+        for entity_id in dict.fromkeys(ids):
+            cached = await self._get_from_cache(entity_id, entity_class)
+            if isinstance(cached, entity_class):
+                found[entity_id] = cached
             else:
                 uncached_ids.append(entity_id)
 
+        collection = self._get_collection_name(self._get_entity_type_code(entity_class))
+        db = self.database
         chunk_size = 500
-
-        # Fetch uncached entities from database
-        if uncached_ids:
-            type_code = self._get_entity_type_code(entity_class)
-            collection = self._get_collection_name(type_code)
-            db = self.database
-
+        for offset in range(0, len(uncached_ids), chunk_size):
+            chunk = uncached_ids[offset : offset + chunk_size]
             find_many = getattr(db, "find_many", None)
-            for offset in range(0, len(uncached_ids), chunk_size):
-                chunk = uncached_ids[offset : offset + chunk_size]
-                if callable(find_many):
-                    results_map = await find_many(collection, chunk)
-                    for entity_id in chunk:
-                        data = results_map.get(entity_id)
-                        if not data:
-                            continue
-                        try:
-                            entity = await self._deserialize_entity(entity_class, data)
-                            if entity:
-                                await self._add_to_cache(entity.id, entity)
-                                cached_entities.append(entity)
-                        except Exception:
-                            continue
-                else:
-                    query = {"id": {"$in": chunk}}
-                    results = await db.find(collection, query)
-                    for data in results:
-                        try:
-                            entity = await self._deserialize_entity(entity_class, data)
-                            if entity:
-                                await self._add_to_cache(entity.id, entity)
-                                cached_entities.append(entity)
-                        except Exception:
-                            continue
-
-        return cached_entities
+            if callable(find_many):
+                rows = (await find_many(collection, chunk)).values()
+            else:
+                rows = await db.find(collection, {"id": {"$in": chunk}})
+            for row in rows:
+                entity = await self._deserialize_for_get(entity_class, row)
+                if entity is not None:
+                    await self._add_to_cache(entity.id, entity, row)
+                    found[entity.id] = entity
+        return [found[entity_id] for entity_id in ids if entity_id in found]
 
     async def delete_batch(self, entities: List[Any]) -> None:
         """Delete multiple entities in a single transaction.
@@ -1982,7 +1989,7 @@ class GraphContext:
                 try:
                     entity_id = entity.id if hasattr(entity, "id") else entity["id"]
                     await db.delete(collection, entity_id)
-                    await self._cache.delete(entity_id)
+                    await self._evict_from_cache(entity_id)
                 except Exception as e:
                     entity_id = (
                         getattr(entity, "id", None) or entity.get("id", "unknown")

@@ -16,6 +16,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 from jvspatial.db.graph_bindings import GraphBindingSummary, LiteralBindingFact
 from jvspatial.db.query import QueryEngine
+from jvspatial.exceptions import DatabaseError, VersionConflictError
 
 
 def projection_fields(fields: Any) -> List[str]:
@@ -1000,15 +1001,3 @@ __all__ = [
     "finalize_find_results",
     "resolve_sort_value",
 ]
-
-
-class DatabaseError(Exception):
-    """Base exception for database operations."""
-
-    pass
-
-
-class VersionConflictError(DatabaseError):
-    """Raised when a document version conflict occurs during update."""
-
-    pass

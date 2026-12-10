@@ -369,7 +369,7 @@ class FileStorageConfig(BaseModel):
         default_factory=lambda: "/tmp/.files" if is_serverless_mode() else "./.files",
     )
     file_storage_base_url: str = Field(default="http://localhost:8000")
-    file_storage_max_size: int = Field(default=100 * 1024 * 1024)  # 100MB default
+    file_storage_max_size: int = Field(default=100 * 1024 * 1024, ge=0)  # 100MB default
 
     # S3 Configuration (only used if provider is "s3")
     s3_bucket_name: Optional[str] = Field(default=None)

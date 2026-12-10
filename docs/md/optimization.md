@@ -322,13 +322,13 @@ filtered = await User.find({"context.user_id": "123", "context.status": "active"
 
 ### Transparent DynamoDB Indexing
 
-DynamoDB implementation automatically:
-- Extracts indexed fields from JSON data
-- Stores them as top-level attributes for GSI support
-- Creates Global Secondary Indexes (GSI) when `create_index()` is called
-- Optimizes queries to use GSIs instead of table scans
-
-This is completely transparent - no code changes needed, just use `indexed=True` annotations.
+The adapter's `create_index()` declares string keys and writes matching
+nonempty string values into top-level index attributes. Other value types
+remain in the JSON document. Single-field equality queries can use a GSI when
+the key type matches. Numeric, boolean and compound-only filters use document
+matching so sparse index membership cannot exclude qualifying records.
+Server-side `COUNT` requires complete predicate coverage. Other counts evaluate
+the remaining conditions before reporting a total.
 
 ### Selective field loading
 

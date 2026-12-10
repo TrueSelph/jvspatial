@@ -371,27 +371,19 @@ class DynamoDB(Database):
         if collection not in self._indexed_fields:
             return indexed_attrs
 
-        for field_path, _index_info in self._indexed_fields[collection].items():
-            # Extract value from nested JSON
+        for field_path, info in self._indexed_fields[collection].items():
             value = self._get_indexed_field_value(data, field_path)
-
-            if value is not None:
-                # Convert field path to attribute name: "context.user_id" -> "idx_context_user_id"
-                attr_name = f"idx_{field_path.replace('.', '_')}"
-
-                # Convert value to DynamoDB format
-                if isinstance(value, str):
-                    indexed_attrs[attr_name] = {"S": value}
-                elif isinstance(value, (int, float)):
-                    indexed_attrs[attr_name] = {"N": str(value)}
-                elif isinstance(value, bool):
-                    indexed_attrs[attr_name] = {"BOOL": value}
-                elif isinstance(value, (list, dict)):
-                    # Complex types stored as JSON string
-                    indexed_attrs[attr_name] = {"S": json.dumps(value, default=str)}
-                else:
-                    # Fallback to string
-                    indexed_attrs[attr_name] = {"S": str(value)}
+            key_type = info.get("attribute_type", "S")
+            if key_type == "S" and isinstance(value, str) and value:
+                indexed_attrs[info["attr_name"]] = {"S": value}
+            elif (
+                key_type == "N"
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            ):
+                indexed_attrs[info["attr_name"]] = {"N": str(value)}
+            # Dynamo indexes are sparse. Keep other JSON types in the document
+            # and omit the physical key rather than sending an invalid key type.
 
         return indexed_attrs
 
@@ -414,26 +406,33 @@ class DynamoDB(Database):
             if collection not in self._gsi_names:
                 self._gsi_names[collection] = set()
 
+            attribute_types = {
+                item["AttributeName"]: item["AttributeType"]
+                for item in response["Table"].get("AttributeDefinitions", [])
+            }
             for gsi in gsis:
                 gsi_name = gsi["IndexName"]
                 self._gsi_names[collection].add(gsi_name)
-
-                # Try to infer field path from GSI name and key schema
-                # GSI names like "gsi_idx_context_user_id" -> "context.user_id"
-                key_schema = gsi.get("KeySchema", [])
-                if key_schema:
-                    # Get the partition key attribute name
-                    partition_key_attr = key_schema[0]["AttributeName"]
-                    # Convert back to field path: "idx_context_user_id" -> "context.user_id"
-                    if partition_key_attr.startswith("idx_"):
-                        field_path = partition_key_attr[4:].replace("_", ".")
-                        if field_path not in self._indexed_fields[collection]:
-                            self._indexed_fields[collection][field_path] = {
-                                "gsi_name": gsi_name,
-                                "unique": False,  # Can't determine from GSI
-                                "direction": 1,
-                                "attr_name": partition_key_attr,
-                            }
+                keys = gsi.get("KeySchema", [])
+                compound = any(
+                    k["KeyType"] == "RANGE" and k["AttributeName"] != "id" for k in keys
+                )
+                for key in keys:
+                    attr_name = key["AttributeName"]
+                    if not attr_name.startswith("idx_"):
+                        continue
+                    field_path = attr_name[4:].replace("_", ".")
+                    info = {
+                        "gsi_name": gsi_name,
+                        "unique": False,
+                        "direction": 1,
+                        "attr_name": attr_name,
+                        "attribute_type": attribute_types.get(attr_name, "S"),
+                        "compound": compound,
+                    }
+                    existing = self._indexed_fields[collection].get(field_path)
+                    if existing is None or existing.get("compound") and not compound:
+                        self._indexed_fields[collection][field_path] = info
 
         except ClientError:
             # If we can't discover indexes, that's okay - they'll be created when needed
@@ -618,6 +617,7 @@ class DynamoDB(Database):
                     raise
                 response = await client.get_item(
                     TableName=table_name,
+                    ConsistentRead=True,
                     Key={
                         "collection": {"S": collection},
                         "id": {"S": record_id},
@@ -970,30 +970,28 @@ class DynamoDB(Database):
             Dictionary with GSI info if match found, None otherwise
             Format: {"gsi_name": str, "field_path": str, "value": Any, "attr_name": str}
         """
-        if collection not in self._indexed_fields:
-            return None
-
-        # Check for single-field index match (simple equality query)
-        for field_path, index_info in self._indexed_fields[collection].items():
-            if field_path in query:
-                # Simple equality match
-                value = query[field_path]
-                # Skip complex queries (operators, etc.)
-                if isinstance(value, dict):
-                    continue
+        for field_path, info in self._indexed_fields.get(collection, {}).items():
+            value = query.get(field_path)
+            if self._can_push_key(info, value) and not info.get("compound"):
                 return {
-                    "gsi_name": index_info["gsi_name"],
+                    "gsi_name": info["gsi_name"],
                     "field_path": field_path,
                     "value": value,
-                    "attr_name": index_info["attr_name"],
+                    "attr_name": info["attr_name"],
                 }
-
-        # Check for compound index match
-        # For compound indexes, we'd need to match multiple fields
-        # This is more complex and would require checking all fields in the index
-        # For now, prioritize single-field indexes
-
         return None
+
+    @staticmethod
+    def _can_push_key(info: Dict[str, Any], value: Any) -> bool:
+        # Numeric/boolean JSON values may have no physical key, including
+        # records written by older deployments. Match them from the document.
+        # Legacy writers also mirrored compound JSON values as strings.
+        return (
+            info.get("attribute_type", "S") == "S"
+            and isinstance(value, str)
+            and bool(value)
+            and not value.startswith(("[", "{"))
+        )
 
     def _build_filter_expression(
         self, query: Dict[str, Any], collection: str
@@ -1021,39 +1019,19 @@ class DynamoDB(Database):
         attr_counter = 0
 
         for field_path, value in query.items():
-            # Skip complex operators
-            if isinstance(value, dict):
-                continue
-
-            # Check if this field is indexed
+            info = self._indexed_fields.get(collection, {}).get(field_path)
             if (
-                collection in self._indexed_fields
-                and field_path in self._indexed_fields[collection]
+                info is None
+                or info.get("compound")
+                or not self._can_push_key(info, value)
             ):
-                index_info = self._indexed_fields[collection][field_path]
-                attr_name = index_info["attr_name"]
-
-                # Add to attribute names
-                attr_name_placeholder = f"#attr{attr_counter}"
-                attr_names[attr_name_placeholder] = attr_name
-
-                # Convert value to DynamoDB format
-                if isinstance(value, str):
-                    value_attr = {"S": value}
-                elif isinstance(value, bool):
-                    value_attr = {"BOOL": value}  # type: ignore[dict-item]
-                elif isinstance(value, (int, float)):
-                    value_attr = {"N": str(value)}
-                else:
-                    value_attr = {"S": str(value)}
-
-                # Add to attribute values
-                value_placeholder = f":val{attr_counter}"
-                attr_values[value_placeholder] = value_attr
-
-                # Add filter condition
-                filter_parts.append(f"{attr_name_placeholder} = {value_placeholder}")
-                attr_counter += 1
+                continue
+            attr_placeholder = f"#attr{attr_counter}"
+            value_placeholder = f":val{attr_counter}"
+            attr_names[attr_placeholder] = info["attr_name"]
+            attr_values[value_placeholder] = {"S": value}
+            filter_parts.append(f"{attr_placeholder} = {value_placeholder}")
+            attr_counter += 1
 
         if not filter_parts:
             return None, {}, {}
@@ -1095,14 +1073,7 @@ class DynamoDB(Database):
                 if gsi_match and not q.get("$or") and not q.get("$and"):
                     attr_name = gsi_match["attr_name"]
                     value = gsi_match["value"]
-                    if isinstance(value, str):
-                        value_attr: Dict[str, Any] = {"S": value}
-                    elif isinstance(value, bool):
-                        value_attr = {"BOOL": value}  # type: ignore[dict-item]
-                    elif isinstance(value, (int, float)):
-                        value_attr = {"N": str(value)}
-                    else:
-                        value_attr = {"S": str(value)}
+                    value_attr = {"S": value}
 
                     # Anything in the query other than the indexed field
                     # would need post-filtering, which Select=COUNT cannot
@@ -1116,7 +1087,7 @@ class DynamoDB(Database):
                     filter_expr, filter_attr_names, filter_attr_values = (
                         self._build_filter_expression(remaining, collection)
                     )
-                    if not remaining or filter_expr is not None:
+                    if len(filter_attr_values) == len(remaining):
                         expr_attr_names = {"#key": attr_name}
                         expr_attr_values = {":val": value_attr}
                         if filter_expr:
@@ -1152,26 +1123,9 @@ class DynamoDB(Database):
             )
             scan_attr_names = {"#coll": "collection"}
             scan_attr_values = {":collection_val": {"S": collection}}
-            # Decide whether the query is fully push-downable. It is iff
-            # every value is either scalar (handled by _build_filter_expression
-            # for indexed fields) and there's no extra Python work needed.
-            non_pushdown_keys = []
-            for k, v in q.items():
-                if k.startswith("$"):
-                    non_pushdown_keys.append(k)
-                    continue
-                if isinstance(v, dict):
-                    # Operator dicts are not handled by _build_filter_expression.
-                    non_pushdown_keys.append(k)
-                    continue
-                if (
-                    collection in self._indexed_fields
-                    and k in self._indexed_fields[collection]
-                ):
-                    continue
-                non_pushdown_keys.append(k)
-
-            if not q or (filter_expr is not None and not non_pushdown_keys):
+            # The translator emits one bound value per supported predicate.
+            # COUNT cannot evaluate remaining predicates after dropping rows.
+            if len(filter_attr_values) == len(q):
                 if filter_expr:
                     scan_attr_names.update(filter_attr_names)
                     scan_attr_values.update(filter_attr_values)
@@ -1259,14 +1213,7 @@ class DynamoDB(Database):
                     value = gsi_match["value"]
 
                     value_attr: Dict[str, Any]
-                    if isinstance(value, str):
-                        value_attr = {"S": value}
-                    elif isinstance(value, (int, float)):
-                        value_attr = {"N": str(value)}
-                    elif isinstance(value, bool):
-                        value_attr = {"BOOL": value}  # type: ignore[dict-item]
-                    else:
-                        value_attr = {"S": str(value)}
+                    value_attr = {"S": value}
 
                     # Build FilterExpression for additional filters
                     remaining_query = {
@@ -1752,6 +1699,7 @@ class DynamoDB(Database):
                             "unique": unique,
                             "direction": 1,
                             "attr_name": f"idx_{field_path.replace('.', '_')}",
+                            "compound": True,
                         }
                 self._gsi_names[collection].add(gsi_name)
 

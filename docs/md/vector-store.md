@@ -90,14 +90,15 @@ await db.save(
 )
 ```
 
-The adapter mirrors the vector field into the dedicated `embedding` column
-on save. It also stays in the JSONB `data` blob so a subsequent `get()`
-returns the embedding alongside the rest of the record without a second
-round trip.
+Each insert, replacement save and atomic update writes the JSONB document
+and configured vector columns together. A replacement that omits a vector
+or sets it to `None` clears its physical column. If PostgreSQL rejects a
+vector, the previous document and vector remain intact.
 
-For bulk loading, use `bulk_save_detailed` — it uses `COPY FROM STDIN` for
-the JSONB rows plus a follow-up `UPDATE` for any vectors that were set in
-the batch (single round trip per batch).
+For bulk loading, `bulk_save_detailed` copies JSONB records into a temporary
+table, merges them and synchronizes the configured vector columns in the
+same transaction. If the batch fails, it retries records individually and
+reports which IDs failed.
 
 ## Similarity queries — `$near`
 

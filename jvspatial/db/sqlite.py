@@ -118,6 +118,7 @@ class SQLiteDB(Database):
 
             # Store as string for aiosqlite
             self.db_path_str = str(self.db_path)
+            self._entity_cache_identity = ("sqlite", self.db_path_str)
 
         from .database import _validate_scan_limit
 

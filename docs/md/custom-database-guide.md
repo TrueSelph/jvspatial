@@ -170,6 +170,8 @@ class Database(ABC):
 4. **Dictionary-based data** - All data is passed as dictionaries
 5. **Query matching** - The `find()` method should support simple dictionary-based queries
 6. **Index support** - Implement `create_index()` for query optimization (can be no-op for databases without indexing). Optionally override `drop_deprecated_indexes()` for named-index orphan cleanup (default no-op).
+7. **Atomic creation** - Implement `insert_if_absent` to coordinate deterministic-ID creation across workers. Return the stored winner when the ID already exists. `Root.get()` uses this primitive on first creation. Older adapters without it retain an event-loop-local fallback.
+
 
 ---
 

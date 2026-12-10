@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from jvspatial.db.postgres import PostgresTransaction
+from jvspatial.db.postgres import PostgresDB, PostgresTransaction
 
 
 class _FakeRow(dict):
@@ -27,22 +27,12 @@ async def test_transaction_exposes_find_one_and_update() -> None:
 
 
 @pytest.mark.asyncio
-async def test_transaction_find_one_and_update_uses_held_connection() -> None:
+async def test_transaction_find_one_and_update_uses_held_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """CAS must run on the held connection with FOR UPDATE, no nested txn."""
-    db = MagicMock()
-    db.schema_name = "public"
-    db._bootstrap_collection = AsyncMock()
-    db._split_payload = MagicMock(
-        return_value=("o.WorkItem.1", "WorkItem", None, '{"id":"o.WorkItem.1"}')
-    )
-    db._record_from_row = MagicMock(
-        side_effect=lambda row: {
-            "id": "o.WorkItem.1",
-            "entity": "WorkItem",
-            "context": {"status": "queued", "lease_fence": 0},
-        }
-    )
-    db._validate_insert_if_absent = MagicMock()
+    db = PostgresDB(dsn="postgresql://unused")
+    monkeypatch.setattr(db, "_bootstrap_collection", AsyncMock())
 
     conn = AsyncMock()
     conn.fetchrow = AsyncMock(

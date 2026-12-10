@@ -28,7 +28,7 @@ await storage.save_file("documents/report.pdf", pdf_bytes)
 url = await storage.get_file_url("documents/report.pdf", expires_in=300)
 ```
 
-A presigned URL grants access until expiry, subject to the signing credentials and bucket policy. S3's version helpers store copies under generated keys. Callers that require a particular revision should retain the ID returned by `create_version`. The local and S3 implementations currently return different types from `get_latest_version`.
+A presigned URL grants access until expiry, subject to the signing credentials and bucket policy. S3's version helpers store copies under generated keys. Use `await storage.get_latest_version_id(path)` on either provider to obtain a version ID, or `None` when there is no revision. Local storage follows the published pointer. S3 compares modification times across all listing pages and breaks timestamp ties by version ID. To retain a particular revision when creating it, store the local result’s `version_id` field or the string returned by S3. The legacy `get_latest_version` still returns a local metadata dictionary with content, or bytes on S3.
 
 ## HTTP endpoints
 
@@ -69,7 +69,7 @@ curl 'http://127.0.0.1:8000/api/files/documents/note.txt'
 
 On an auth-enabled server, supply the authorization header on protected requests. Use the provider's `list_files` and `get_metadata` for listing and metadata. Configure application-level ownership checks if different authenticated users have different file grants.
 
-The upload handler reads the multipart file into memory before provider validation. The server's local storage setup currently passes a size option the provider factory ignores. To bound HTTP uploads before buffering, enforce the limit at ingress. For direct local provider calls, `create_storage("local", max_size_mb=...)` configures the validator.
+Set `file_storage_max_size` in the server’s `file_storage` config in bytes (default 100 MiB). The handler reads the parsed multipart file in bounded chunks and returns HTTP 413 if the file exceeds that limit. Successful uploads pass bytes to the provider. The same limit configures local and S3 validators. For direct factory calls use `max_size_mb` in MiB. A reverse proxy request-body limit can also bound the entire multipart request before form parsing.
 
 ## URL proxies
 

@@ -37,6 +37,8 @@ class LayeredCache(CacheBackend):
     4. On write, update both L1 and L2
     """
 
+    stores_entity_records = True
+
     def __init__(
         self,
         l1_size: Optional[int] = None,
@@ -55,9 +57,8 @@ class LayeredCache(CacheBackend):
             fallback_to_l1: Continue with L1 only if Redis unavailable
         """
         # Initialize L1 cache (fast local memory)
-        l1_size = (
-            l1_size or env("JVSPATIAL_L1_CACHE_SIZE", default=500, parse=int) or 500
-        )
+        if l1_size is None:
+            l1_size = env("JVSPATIAL_L1_CACHE_SIZE", default=500, parse=int)
         self.l1 = MemoryCache(max_size=l1_size)
 
         # Initialize L2 cache (shared Redis)
@@ -99,11 +100,10 @@ class LayeredCache(CacheBackend):
 
         # Check L2 (distributed cache) if available
         if self.l2_available and self.l2:
-            value = await self.l2.get(key)
-            if value is not None:
-                # Promote to L1 for faster subsequent access
-                await self.l1.set(key, value)
-                return value
+            value, remaining = await self.l2._get_for_promotion(key)
+            if value is not None and remaining > 0:
+                await self.l1.set(key, value, ttl=remaining)
+            return value
 
         return None
 
@@ -113,10 +113,12 @@ class LayeredCache(CacheBackend):
         Args:
             key: Cache key
             value: Value to cache
-            ttl: Time-to-live in seconds (applied to L2 only)
+            ttl: Time-to-live in seconds (applies to both layers)
         """
         # Always set in L1 (fast local cache)
-        await self.l1.set(key, value, ttl=ttl)
+        await self.l1.set(
+            key, value, ttl=ttl or (self.l2.default_ttl if self.l2 else None)
+        )
 
         # Also set in L2 (distributed cache) if available
         if self.l2_available and self.l2:
@@ -228,10 +230,9 @@ class LayeredCache(CacheBackend):
             pattern: Pattern to match (e.g., "user:*", "node:123:*")
 
         Returns:
-            Number of keys deleted from L2 (L1 doesn't support patterns)
+            Number of keys deleted from L2
         """
-        # Clear entire L1 cache (doesn't support pattern matching)
-        await self.l1.clear()
+        await self.l1.invalidate_by_pattern(pattern)
 
         # Invalidate pattern in L2
         deleted = 0
@@ -247,7 +248,7 @@ class LayeredCache(CacheBackend):
             pattern: Pattern to match (e.g., "user:*", "node:123:*")
 
         Returns:
-            Number of keys deleted from L2 (L1 doesn't support patterns)
+            Number of keys deleted from L2
         """
         return await self.invalidate_pattern(pattern)
 
@@ -282,7 +283,9 @@ class LayeredCache(CacheBackend):
             ttl: Time to live in seconds
         """
         # Store in L1
-        await self.l1.set(key, value, ttl)
+        await self.l1.set(
+            key, value, ttl=ttl or (self.l2.default_ttl if self.l2 else None)
+        )
 
         # Store in L2 with tags
         if self.l2_available and self.l2:

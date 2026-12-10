@@ -22,13 +22,13 @@ with scoped_default_context(ctx):
     book = await Book.get(book_id)  # Book is an application-defined entity.
 ```
 
-For a context with zero process-cache capacity, pass `create_cache("memory", cache_size=0)`. The request identity map has its own lifecycle. A bare `GraphContext()` calls `create_cache()` with the memory defaults.
+For a context with zero process-cache capacity, pass `create_cache("memory", cache_size=0)`. The request identity map has its own lifecycle. A context constructed without a backend calls `create_default_cache()` and honors the cache environment settings below.
 
 ## Cache backends
 
 - **Memory** holds Python values in the current process. A positive `ttl` on an entry expires it on subsequent access. Entries without a TTL live until eviction, deletion or clear.
-- **Redis** supports shared JSON-serializable values. Install the `cache` extra. The default JSON serializer cannot encode a live Pydantic entity instance. Use Redis directly for serializable application data. Redis configuration and compatibility settings are covered in [security operational notes](security-operational-notes.md).
-- **Layered** checks local memory before Redis and promotes Redis hits into memory. Other processes can retain their own L1 copies after a Redis update. Promotion currently loses the remaining Redis TTL. Use direct Redis reads where shared expiry or invalidation matters.
+- **Redis** supports shared JSON-serializable values. Install the `cache` extra. GraphContext stores portable persistence records and hydrates each hit into the reading context. Redis statistics expose only the scheme, host and port. Redis configuration and compatibility settings are covered in [security operational notes](security-operational-notes.md).
+- **Layered** checks local memory before Redis and promotes Redis hits into memory. Other processes can retain their own L1 copies after a Redis update. Local writes use the explicit or default Redis TTL. Promotion uses the remaining whole seconds observed with the Redis value. Values with less than one second or without a known expiry are served directly.
 
 ```python
 from jvspatial import create_cache
@@ -41,7 +41,9 @@ finally:
     await cache.close()
 ```
 
-`jvspatial.cache.create_default_cache()` explicitly selects a backend using `JVSPATIAL_CACHE_BACKEND` and `JVSPATIAL_CACHE_SIZE`. With the default memory selection, setting `JVSPATIAL_REDIS_URL` selects layered caching. The factory maps a zero size from the environment back to 1,000. Use the explicit memory constructor above to disable storage.
+`jvspatial.cache.create_default_cache()` explicitly selects a backend using `JVSPATIAL_CACHE_BACKEND` and `JVSPATIAL_CACHE_SIZE`. With the default memory selection, setting `JVSPATIAL_REDIS_URL` selects layered caching. A zero size disables local memory storage. `JVSPATIAL_L1_CACHE_SIZE` overrides the general capacity for layered caches.
+
+Entity cache entries for JSON and file-backed SQLite use the absolute path resolved by the adapter as their store identity. MongoDB entries on plain connection URLs use the connection URL and database name. MongoDB URLs containing credentials or connection options use a private namespace per context. MongoDB application reads with per-request grants still require an authorization check on each retrieved record. Use distinct Redis prefixes (`prefix` or `l2_prefix`) or separate Redis deployments when unrelated applications have matching store identifiers, such as local files at the same path on different hosts. Other adapters use a context-private namespace.
 
 ## Database read-through cache
 
@@ -49,7 +51,7 @@ finally:
 db = create_database("json", base_path="./catalog-data", cache_get_size=512, cache_get_ttl=30)
 ```
 
-The TTL is measured in seconds and defaults to 60. Zero selects LRU-only retention. Writes made by other adapters, processes or raw transactions can leave a cached record stale. A database cache hit skips the underlying read, including PostgreSQL row-level security. For tenant-authorized reads, use the uncached path described in [multi-tenant RLS](multi-tenant-rls.md).
+The TTL is measured in seconds and defaults to 60. Zero selects LRU-only retention. Database cache hits return detached records. A transaction completed through the caching adapter expires its entries, including cached misses. Independent writers can still leave a stale entry until expiry or invalidation. PostgreSQL entity, request and database reads always reach the adapter so its current policy applies. See [multi-tenant RLS](multi-tenant-rls.md).
 
 ## Serverless deployments
 

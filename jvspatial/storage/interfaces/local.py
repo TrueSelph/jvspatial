@@ -5,6 +5,7 @@ FileStorageInterface with full security integration and async support.
 """
 
 import asyncio
+import builtins
 import hashlib
 import logging
 import os
@@ -184,20 +185,6 @@ class LocalFileInterface(FileStorageInterface):
         return base
 
     @staticmethod
-    def _validate_version(version: str) -> str:
-        if (
-            not isinstance(version, str)
-            or not version
-            or version in (".", "..")
-            or "/" in version
-            or "\\" in version
-            or "\x00" in version
-            or Path(version).is_absolute()
-        ):
-            raise PathTraversalError("Invalid version identifier", path=str(version))
-        return version
-
-    @staticmethod
     def _require_contained(path: Path, parent: Path) -> Path:
         if not path.resolve().is_relative_to(parent.resolve()):
             raise PathTraversalError(
@@ -215,7 +202,7 @@ class LocalFileInterface(FileStorageInterface):
         content: bytes,
         version: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
-    ) -> str:
+    ) -> Dict[str, Any]:
         """Create a new version of a file.
 
         Args:
@@ -251,9 +238,9 @@ class LocalFileInterface(FileStorageInterface):
         version = self._validate_version(version)
 
         # Sanitize ``file_path`` and derive sandboxed version paths.
-        version_base = self._sanitized_version_base(file_path)
+        version_base = await to_thread(self._sanitized_version_base, file_path)
         version_dir = version_base.with_name(version_base.name + ".versions")
-        self._require_contained(version_dir, self.root_dir)
+        await to_thread(self._require_contained, version_dir, self.root_dir)
         await to_thread(version_dir.mkdir, parents=True, exist_ok=True)
 
         version_metadata = {
@@ -267,9 +254,9 @@ class LocalFileInterface(FileStorageInterface):
         version_file = version_dir / f"{version}.bin"
         metadata_file = version_dir / f"{version}.meta.json"
         latest_file = version_base.with_name(version_base.name + ".latest")
-        self._require_contained(version_file, version_dir)
-        self._require_contained(metadata_file, version_dir)
-        self._require_contained(latest_file, self.root_dir)
+        await to_thread(self._require_contained, version_file, version_dir)
+        await to_thread(self._require_contained, metadata_file, version_dir)
+        await to_thread(self._require_contained, latest_file, self.root_dir)
 
         # 1) Write content atomically (fully durable).
         await to_thread(atomic_write_bytes, version_file, content)
@@ -291,7 +278,9 @@ class LocalFileInterface(FileStorageInterface):
             "size": version_metadata["size"],
         }
 
-    async def get_version(self, file_path: str, version: str) -> Dict[str, Any]:
+    async def get_version(
+        self, file_path: str, version: str
+    ) -> Optional[Dict[str, Any]]:
         """Retrieve a specific version of a file.
 
         Args:
@@ -302,11 +291,11 @@ class LocalFileInterface(FileStorageInterface):
             Dictionary with version information and content
         """
         version = self._validate_version(version)
-        version_base = self._sanitized_version_base(file_path)
+        version_base = await to_thread(self._sanitized_version_base, file_path)
         version_dir = version_base.with_name(version_base.name + ".versions")
         version_file = version_dir / f"{version}.bin"
-        self._require_contained(version_dir, self.root_dir)
-        self._require_contained(version_file, version_dir)
+        await to_thread(self._require_contained, version_dir, self.root_dir)
+        await to_thread(self._require_contained, version_file, version_dir)
 
         if not await to_thread(version_file.exists):
             return None
@@ -315,7 +304,7 @@ class LocalFileInterface(FileStorageInterface):
 
         # Try to get metadata
         metadata_file = version_dir / f"{version}.meta.json"
-        self._require_contained(metadata_file, version_dir)
+        await to_thread(self._require_contained, metadata_file, version_dir)
         metadata = {}
         if await to_thread(metadata_file.exists):
             try:
@@ -343,9 +332,9 @@ class LocalFileInterface(FileStorageInterface):
         Returns:
             List of version information dictionaries
         """
-        version_base = self._sanitized_version_base(file_path)
+        version_base = await to_thread(self._sanitized_version_base, file_path)
         versions_dir = version_base.with_name(version_base.name + ".versions")
-        self._require_contained(versions_dir, self.root_dir)
+        await to_thread(self._require_contained, versions_dir, self.root_dir)
 
         if not await to_thread(versions_dir.exists):
             return []
@@ -359,6 +348,7 @@ class LocalFileInterface(FileStorageInterface):
             try:
                 import json
 
+                await to_thread(self._require_contained, metadata_file, versions_dir)
                 metadata_content = await to_thread(metadata_file.read_text)
                 version_data = json.loads(metadata_content)
                 # Ensure version_id is included
@@ -385,17 +375,17 @@ class LocalFileInterface(FileStorageInterface):
             True if version was deleted, False otherwise
         """
         version = self._validate_version(version)
-        version_base = self._sanitized_version_base(file_path)
+        version_base = await to_thread(self._sanitized_version_base, file_path)
         versions_dir = version_base.with_name(version_base.name + ".versions")
-        self._require_contained(versions_dir, self.root_dir)
+        await to_thread(self._require_contained, versions_dir, self.root_dir)
 
         if not await to_thread(versions_dir.exists):
             return False
 
         version_file = versions_dir / f"{version}.bin"
         metadata_file = versions_dir / f"{version}.meta.json"
-        self._require_contained(version_file, versions_dir)
-        self._require_contained(metadata_file, versions_dir)
+        await to_thread(self._require_contained, version_file, versions_dir)
+        await to_thread(self._require_contained, metadata_file, versions_dir)
 
         deleted = False
 
@@ -409,29 +399,28 @@ class LocalFileInterface(FileStorageInterface):
         logger.info(f"Deleted version {version} for file {file_path}")
         return deleted
 
-    async def get_latest_version(self, file_path: str) -> Optional[Dict[str, Any]]:
-        """Get the latest version identifier for a file.
-
-        Args:
-            file_path: Path to the file
-
-        Returns:
-            Latest version information dictionary, or None if no versions exist
-        """
-        version_base = self._sanitized_version_base(file_path)
+    async def get_latest_version_id(self, file_path: str) -> Optional[str]:
+        """Read the last published version ID without loading its content."""
+        version_base = await to_thread(self._sanitized_version_base, file_path)
         latest_file = version_base.with_name(version_base.name + ".latest")
-        self._require_contained(latest_file, self.root_dir)
-
-        if not await to_thread(latest_file.exists):
-            return None
-
+        await to_thread(self._require_contained, latest_file, self.root_dir)
         try:
-            latest_version_id = await to_thread(latest_file.read_text)
-            # Get the full version info
-            return await self.get_version(file_path, latest_version_id)
-        except Exception as e:
-            logger.warning(f"Failed to read latest version for {file_path}: {e}")
+            version = self._validate_version(await to_thread(latest_file.read_text))
+        except builtins.FileNotFoundError:
             return None
+        versions_dir = version_base.with_name(version_base.name + ".versions")
+        version_file = versions_dir / f"{version}.bin"
+        await to_thread(self._require_contained, versions_dir, self.root_dir)
+        await to_thread(self._require_contained, version_file, versions_dir)
+        if await to_thread(version_file.is_file):
+            return version
+        # Deleting the published revision reveals the newest surviving one.
+        return await super().get_latest_version_id(file_path)
+
+    async def get_latest_version(self, file_path: str) -> Optional[Dict[str, Any]]:
+        """Return the latest revision's metadata and content, if present."""
+        latest = await self.get_latest_version_id(file_path)
+        return await self.get_version(file_path, latest) if latest else None
 
     async def save_file(
         self, file_path: str, content: bytes, metadata: Optional[Dict[str, Any]] = None
@@ -611,12 +600,6 @@ class LocalFileInterface(FileStorageInterface):
         try:
             full_path = await asyncio.to_thread(self._get_full_path, file_path)
 
-            # Check if file exists
-            if not await asyncio.to_thread(full_path.exists):
-                raise FileNotFoundError(
-                    f"File not found: {file_path}", file_path=file_path
-                )
-
             from ._stream import stream_reader
 
             # stream_reader owns this handle and closes it after in-flight reads.
@@ -631,6 +614,10 @@ class LocalFileInterface(FileStorageInterface):
 
             logger.debug(f"File streaming completed: {file_path}")
 
+        except builtins.FileNotFoundError as e:
+            raise FileNotFoundError(
+                f"File not found: {file_path}", file_path=file_path
+            ) from e
         except FileNotFoundError:
             raise
         except Exception as e:
@@ -769,31 +756,9 @@ class LocalFileInterface(FileStorageInterface):
 
         return url
 
-    async def serve_file(self, file_path: str) -> AsyncIterator[bytes]:  # type: ignore[override,misc]
-        """Serve file for HTTP response.
-
-        For local storage, this uses FastAPI's FileResponse if available,
-        otherwise falls back to streaming.
-
-        Args:
-            file_path: Relative file path
-
-        Yields:
-            File content chunks or FileResponse
-
-        Raises:
-            FileNotFoundError: If file doesn't exist
-        """
-
-        logger.debug(f"Serving file: {file_path}")
-
-        # Verify file exists
-        if not await self.file_exists(file_path):
-            raise FileNotFoundError(f"File not found: {file_path}", file_path=file_path)
-
-        # Stream file content
-        async for chunk in self.stream_file(file_path):
-            yield chunk
+    def serve_file(self, file_path: str) -> AsyncIterator[bytes]:
+        """Stream the file through the provider's owned reader."""
+        return self.stream_file(file_path)
 
     async def list_files(
         self, prefix: str = "", max_results: int = 1000

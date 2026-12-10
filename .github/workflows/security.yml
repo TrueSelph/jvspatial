@@ -1,14 +1,13 @@
 name: Security audit
 
-# Runs pip-audit weekly and on any change to dependency declarations.
-# Currently non-blocking (continue-on-error: true) so an upstream CVE
-# disclosure doesn't block unrelated PRs while a maintainer triages.
-# Flip to ``false`` once the dependency hygiene baseline is clean.
+# Audit both dependency trees on relevant changes and on the weekly schedule.
+# The Python job reports advisories for triage. The UI audit and build must pass.
 
 on:
   pull_request:
     paths:
       - 'pyproject.toml'
+      - 'jvgraph-ui/**'
       - '.github/workflows/security.yml'
   push:
     branches:
@@ -16,6 +15,7 @@ on:
       - dev
     paths:
       - 'pyproject.toml'
+      - 'jvgraph-ui/**'
   schedule:
     # Mondays at 06:00 UTC. Catches CVEs disclosed over the weekend
     # before adopters hit them.
@@ -59,19 +59,8 @@ jobs:
 
       - name: Run pip-audit
         run: |
-          # We audit an explicit requirements list rather than the
-          # environment because jvspatial itself (0.0.x) isn't on PyPI
-          # yet -- env-mode pip-audit fails on it both as a regular
-          # install ("Dependency not found on PyPI") and as an editable
-          # install ("distribution marked as editable"; --skip-editable
-          # is unreliable across pip-audit versions). Generating a
-          # filtered freeze-list and feeding it via -r side-steps the
-          # whole detection path.
-          #
-          # --strict: fail on any vulnerability in the resolved deps.
-          # The whole job is wrapped in continue-on-error today so a
-          # CVE in a transitive dep doesn't block unrelated PRs while
-          # a maintainer triages.
+          # Audit the resolved third-party dependencies. The local project
+          # build is excluded so its version need not match a published wheel.
           pip list --format=freeze \
             | grep -iv '^jvspatial' \
             | grep -iv '^-e' \
@@ -80,3 +69,20 @@ jobs:
           cat /tmp/audit-reqs.txt
           echo "::endgroup::"
           pip-audit --strict -r /tmp/audit-reqs.txt --progress-spinner off
+
+  ui-audit:
+    name: Graph viewer dependency audit and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: jvgraph-ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: jvgraph-ui/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm audit
+      - run: npm run build:embed

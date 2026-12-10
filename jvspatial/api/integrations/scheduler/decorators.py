@@ -5,13 +5,16 @@ schedule functions and walkers to run at specific intervals using the
 scheduler service.
 """
 
-import functools
+from __future__ import annotations
+
 import inspect
 import logging
-from typing import Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from .models import ScheduleConfig, ScheduledTask
-from .scheduler import SchedulerService
+
+if TYPE_CHECKING:
+    from .scheduler import SchedulerService
 
 # Global registry to store scheduled functions and walkers
 _scheduled_registry: Dict[str, Dict[str, Any]] = {}
@@ -56,7 +59,7 @@ async def register_scheduled_tasks(scheduler: SchedulerService) -> None:
     for task_id, task_info in _scheduled_registry.items():
         try:
             task = task_info["task"]
-            await scheduler.register_task(task)
+            await scheduler.register_task(task.model_copy(deep=True))
             registered_count += 1
             logger.debug(f"Registered scheduled task: {task_id}")
         except Exception as e:
@@ -154,16 +157,7 @@ def on_schedule(
         func._scheduled_config = schedule_config  # type: ignore[attr-defined]
         func._is_scheduled = True  # type: ignore[attr-defined]
 
-        @functools.wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            return func(*args, **kwargs)
-
-        # Copy scheduling metadata to wrapper
-        wrapper._scheduled_task_id = actual_task_id  # type: ignore[attr-defined]
-        wrapper._scheduled_config = schedule_config  # type: ignore[attr-defined]
-        wrapper._is_scheduled = True  # type: ignore[attr-defined]
-
-        return wrapper
+        return func
 
     return decorator
 

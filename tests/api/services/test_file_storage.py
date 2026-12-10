@@ -1,46 +1,32 @@
-"""Test suite for FileStorageService."""
+"""FileStorageService response lifecycle tests."""
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-# FileStorageService not available in services
-# from jvspatial.storage import FileStorageInterface
+from jvspatial.api.services.file_storage import FileStorageService
 
 
-# Mock FileStorageService for testing
-class FileStorageService:
-    def __init__(self, file_interface):
-        self.file_interface = file_interface
+async def test_disconnect_closes_preopened_provider_stream():
+    closed = []
 
+    async def serve(path):
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed.append(path)
 
-class TestFileStorageService:
-    """Test FileStorageService functionality."""
+    interface = Mock(serve_file=serve)
+    response = await FileStorageService(interface).handle_serve("notes.txt")
 
-    def setup_method(self):
-        """Set up test environment."""
-        self.file_interface = MagicMock()
-        self.service = FileStorageService(self.file_interface)
+    async def disconnect(message):
+        raise OSError("client disconnected")
 
-    async def test_file_storage_service_initialization(self):
-        """Test file storage service initialization."""
-        assert self.service is not None
-        assert self.service.file_interface is not None
+    from starlette.requests import ClientDisconnect
 
-    async def test_configure_storage(self):
-        """Test configuring storage."""
-        # The current implementation doesn't have a configure_storage method
-        # The file_interface is set in the constructor
-        assert self.service.file_interface is not None
-
-    async def test_get_storage_interface(self):
-        """Test getting storage interface."""
-        # The current implementation doesn't have a get_storage_interface method
-        # The file_interface is accessible directly
-        assert self.service.file_interface is not None
-
-    async def test_get_storage_interface_none(self):
-        """Test getting storage interface when none configured."""
-        # The current implementation doesn't have a get_storage_interface method
-        # The file_interface is accessible directly
-        assert self.service.file_interface is not None
+    with pytest.raises((OSError, ClientDisconnect)):
+        await response(
+            {"type": "http", "asgi": {"spec_version": "2.4"}}, AsyncMock(), disconnect
+        )
+    assert closed == ["notes.txt"]

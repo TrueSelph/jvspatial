@@ -103,3 +103,46 @@ class TestPathLockManager:
     def test_invalid_max_locks(self) -> None:
         with pytest.raises(ValueError):
             PathLockManager(max_locks=0)
+
+
+def test_key_stays_pinned_between_registry_lookup_and_acquire():
+    manager = PathLockManager(max_locks=1)
+    waiting = threading.Event()
+    proceed = threading.Event()
+
+    class DelayedLock:
+        def __init__(self):
+            self.inner = threading.Lock()
+
+        def acquire(self, blocking=True):
+            if blocking:
+                waiting.set()
+                assert proceed.wait(timeout=5)
+            return self.inner.acquire(blocking)
+
+        def release(self):
+            self.inner.release()
+
+        def __enter__(self):
+            self.acquire()
+
+        def __exit__(self, *args):
+            self.release()
+
+    lock = DelayedLock()
+    manager._locks["record"] = lock
+
+    def enter():
+        with manager.lock("record"):
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(enter)
+        try:
+            assert waiting.wait(timeout=5)
+            with manager.lock("other"):
+                assert manager._locks.get("record") is lock
+        finally:
+            proceed.set()
+        first.result(timeout=5)
+    assert len(manager) == 1

@@ -278,3 +278,29 @@ class TestPostgresIndexOrdering:
 
         assert "node_context_created_at_idx" in asc
         assert "node_context_created_at_idx" in desc
+
+
+async def test_dynamo_uses_only_matching_wire_key_types_and_complete_indexes():
+    pytest.importorskip("aioboto3")
+    from jvspatial.db.dynamodb import DynamoDB
+
+    db = DynamoDB(table_name="typed")
+    db._indexed_fields["object"] = {
+        "kind": {"gsi_name": "by_kind", "attr_name": "idx_kind"},
+        "category": {
+            "gsi_name": "paired",
+            "attr_name": "idx_category",
+            "compound": True,
+        },
+        "status": {"gsi_name": "paired", "attr_name": "idx_status", "compound": True},
+    }
+    for value in (42, False, "", None):
+        doc = {"kind": value}
+        assert db._extract_indexed_fields(doc, "object") == {}
+        assert db._find_matching_gsi("object", doc) is None
+        assert db._build_filter_expression(doc, "object")[0] is None
+    assert db._extract_indexed_fields({"kind": "42"}, "object") == {
+        "idx_kind": {"S": "42"}
+    }
+    assert db._find_matching_gsi("object", {"status": "active"}) is None
+    assert db._find_matching_gsi("object", {"category": "jobs"}) is None

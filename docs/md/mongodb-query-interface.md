@@ -304,7 +304,7 @@ class UserAnalyzer(Walker):
         colleagues = await User.find({
             "context.department": here.department,
             "context.active": True,
-            "context.id": {"$ne": here.id}  # Exclude current user
+            "id": {"$ne": here.id}  # Exclude current user
         })
 
         # Process colleagues

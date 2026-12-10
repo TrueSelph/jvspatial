@@ -350,6 +350,14 @@ def _translate_partial_filter_expression(
 # ---- adapter ----------------------------------------------------------------
 
 
+def _write_tenant_sql(data: str, tenant: str) -> str:
+    """Stamp an omitted tenant from the current connection, preserving explicit null."""
+    return (
+        f"CASE WHEN {data} ? 'tenant_id' THEN {tenant} "
+        "ELSE NULLIF(current_setting('app.tenant_id', true), '') END"
+    )
+
+
 class PostgresDB(Database):
     """PostgreSQL database adapter backed by asyncpg + JSONB.
 
@@ -360,6 +368,7 @@ class PostgresDB(Database):
 
     # PostgreSQL supports full ACID transactions backed by a held pool
     # connection. See ``begin_transaction`` and ``PostgresTransaction`` below.
+    requires_policy_reads = True
     supports_transactions: bool = True
     supports_native_graph_paging: bool = True
     supports_native_projected_reads: bool = True
@@ -864,8 +873,8 @@ class PostgresDB(Database):
         """Extract (id, entity, tenant_id, data_json) from a record dict.
 
         ``tenant_id`` is optional and reads from ``data["tenant_id"]`` when
-        present — multi-tenant callers set it via ``Object``-level field
-        declaration; single-tenant callers leave it NULL.
+        present. The write statement stamps an omitted tenant from the held
+        connection. Single-tenant writes without a scope leave it NULL.
 
         Raises:
             ValueError: ``data`` lacks an ``id`` field.
@@ -935,55 +944,36 @@ class PostgresDB(Database):
 
     # ---- CRUD --------------------------------------------------------------
 
+    def _record_insert(
+        self, collection: str, data: Dict[str, Any], *, if_absent: bool = False
+    ) -> Tuple[str, List[Any]]:
+        """Build one INSERT publishing JSONB and all physical vectors together."""
+        table = f"{_safe_collection(self.schema_name)}.{_safe_collection(collection)}"
+        columns = ["id", "entity", "tenant_id", "data"]
+        values = ["$1", "$2", _write_tenant_sql("$4::jsonb", "$3::text"), "$4::jsonb"]
+        args: List[Any] = list(self._split_payload(data))
+        for field in self._vector_columns.get(collection, {}):
+            columns.append(_safe_collection(field))
+            value = data.get(field)
+            args.append(self._encode_vector(value) if value is not None else None)
+            values.append(f"${len(args)}::text::vector")
+        if if_absent:
+            on_conflict = "DO NOTHING RETURNING data"
+        else:
+            updates = [f"{col} = EXCLUDED.{col}" for col in columns[1:]]
+            on_conflict = f"DO UPDATE SET {', '.join(updates)}, updated_at = NOW()"
+        sql = (
+            f"INSERT INTO {table} ({', '.join(columns)}, updated_at) "
+            f"VALUES ({', '.join(values)}, NOW()) ON CONFLICT (id) {on_conflict}"
+        )
+        return sql, args
+
     async def save(self, collection: str, data: Dict[str, Any]) -> Dict[str, Any]:
-        """Upsert a record. Returns the saved record dict.
-
-        Uses ``INSERT ... ON CONFLICT (id) DO UPDATE`` so save is idempotent
-        and atomic per-row.
-        """
+        """Atomically upsert a record, including its configured physical vectors."""
         await self._bootstrap_collection(collection)
-        rec_id, entity, tenant, data_json = self._split_payload(data)
-        col = _safe_collection(collection)
-        schema = _safe_collection(self.schema_name)
-
-        # Extract any vector-typed fields configured for this collection.
-        vector_cols = self._vector_columns.get(collection, {})
-        vec_updates: Dict[str, str] = {}
-        for fname in vector_cols:
-            if fname in data and data[fname] is not None:
-                vec_updates[fname] = self._encode_vector(data[fname])
-
+        stmt, args = self._record_insert(collection, data)
         async with self._acquire_conn() as conn:
-            await conn.execute(
-                f"""
-                INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-                VALUES ($1, $2, $3, $4::jsonb, NOW())
-                ON CONFLICT (id) DO UPDATE SET
-                    entity     = EXCLUDED.entity,
-                    tenant_id  = EXCLUDED.tenant_id,
-                    data       = EXCLUDED.data,
-                    updated_at = NOW()
-                """,
-                rec_id,
-                entity,
-                tenant,
-                data_json,
-            )
-            # Second round trip when vector columns are configured. Keeps
-            # the hot non-vector path single-statement; pays one extra
-            # query only when embeddings are part of the record.
-            if vec_updates:
-                set_clauses: List[str] = []
-                bind: List[Any] = []
-                for i, (fname, vec) in enumerate(vec_updates.items(), start=1):
-                    set_clauses.append(f"{fname} = ${i}::vector")
-                    bind.append(vec)
-                bind.append(rec_id)
-                await conn.execute(
-                    f"UPDATE {schema}.{col} SET {', '.join(set_clauses)} "
-                    f"WHERE id = ${len(bind)}",
-                    *bind,
-                )
+            await conn.execute(stmt, *args)
         return data
 
     async def insert_if_absent(
@@ -999,25 +989,13 @@ class PostgresDB(Database):
         no row is returned, ``SELECT`` loads the existing stored record.
         Honors tenant scoping via :meth:`_acquire_conn`.
         """
-        self._validate_insert_if_absent(data, conflict_target)
+        rec_id = self._validate_insert_if_absent(data, conflict_target)
         await self._bootstrap_collection(collection)
-        rec_id, entity, tenant, data_json = self._split_payload(data)
         col = _safe_collection(collection)
         schema = _safe_collection(self.schema_name)
-
+        stmt, args = self._record_insert(collection, data, if_absent=True)
         async with self._acquire_conn() as conn:
-            row = await conn.fetchrow(
-                f"""
-                INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-                VALUES ($1, $2, $3, $4::jsonb, NOW())
-                ON CONFLICT (id) DO NOTHING
-                RETURNING data
-                """,
-                rec_id,
-                entity,
-                tenant,
-                data_json,
-            )
+            row = await conn.fetchrow(stmt, *args)
             if row is not None:
                 return InsertIfAbsentResult(
                     record=self._record_from_row(row), created=True
@@ -1946,7 +1924,8 @@ class PostgresDB(Database):
                     await conn.execute(
                         f"""
                         INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-                        SELECT id, entity, tenant_id, data, NOW() FROM _jvs_bulk_{col}
+                        SELECT id, entity, {_write_tenant_sql("data", "tenant_id")}, data, NOW()
+                        FROM _jvs_bulk_{col}
                         ON CONFLICT (id) DO UPDATE SET
                             entity     = EXCLUDED.entity,
                             tenant_id  = EXCLUDED.tenant_id,
@@ -1958,13 +1937,19 @@ class PostgresDB(Database):
                     # this transaction; JSONB alone does not populate them.
                     for field_name in self._vector_columns.get(collection, {}):
                         updates = [
-                            (self._encode_vector(record[field_name]), str(record["id"]))
+                            (
+                                (
+                                    self._encode_vector(record[field_name])
+                                    if record.get(field_name) is not None
+                                    else None
+                                ),
+                                str(record["id"]),
+                            )
                             for record in final_records.values()
-                            if field_name in record and record[field_name] is not None
                         ]
                         if updates:
                             await conn.executemany(
-                                f"UPDATE {schema}.{col} SET {field_name} = $1::vector WHERE id = $2",
+                                f"UPDATE {schema}.{col} SET {field_name} = $1::text::vector WHERE id = $2",
                                 updates,
                             )
             return BulkSaveResult(attempted=attempted, saved=attempted, failed_ids=[])
@@ -2488,23 +2473,8 @@ class PostgresDB(Database):
                 if record_id is not None:
                     doc["id"] = str(record_id)
 
-                # Inline save (we own the transaction).
-                rec_id, entity, tenant, data_json = self._split_payload(doc)
-                await conn.execute(
-                    f"""
-                    INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-                    VALUES ($1, $2, $3, $4::jsonb, NOW())
-                    ON CONFLICT (id) DO UPDATE SET
-                        entity     = EXCLUDED.entity,
-                        tenant_id  = EXCLUDED.tenant_id,
-                        data       = EXCLUDED.data,
-                        updated_at = NOW()
-                    """,
-                    rec_id,
-                    entity,
-                    tenant,
-                    data_json,
-                )
+                stmt, args = self._record_insert(collection, doc)
+                await conn.execute(stmt, *args)
                 return doc
 
     def _pop_vector_clause(
@@ -2530,9 +2500,7 @@ class PostgresDB(Database):
             if fname not in filtered:
                 continue
             cond = filtered[fname]
-            if not isinstance(cond, dict) or "$near" in cond is False:
-                continue
-            if "$near" not in cond:
+            if not isinstance(cond, dict) or "$near" not in cond:
                 continue
             vec_value = cond["$near"]
             try:
@@ -2894,8 +2862,14 @@ class PostgresDB(Database):
 
     async def drop_deprecated_indexes(self, deprecated: Dict[str, List[str]]) -> None:
         """Drop indexes named in ``deprecated`` (collection -> list of names)."""
-        if not deprecated:
+        if not any(deprecated.values()):
             return
+        if self.index_creation == "managed":
+            from .indexes import ManagedSchemaError
+
+            raise ManagedSchemaError(
+                "Dropping indexes requires a reviewed maintenance plan"
+            )
         pool = await self._ensure_pool()
         schema = _safe_collection(self.schema_name)
         async with pool.acquire() as conn:
@@ -2947,6 +2921,8 @@ class PostgresTransaction(Transaction):
         connection: asyncpg ``Connection`` checked out from the pool.
         transaction: asyncpg ``Transaction`` object already started.
     """
+
+    requires_policy_reads = True
 
     def __init__(self, db: "PostgresDB", connection: Any, transaction: Any) -> None:
         import uuid
@@ -3016,29 +2992,13 @@ class PostgresTransaction(Transaction):
     @_serialized_transaction_operation
     async def save(self, collection: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Upsert ``data`` into ``collection`` within this transaction."""
-        col = _safe_collection(collection)
-        schema = _safe_collection(self._db.schema_name)
         await self._db._bootstrap_collection(
             collection,
             connection=self._connection,
             pending=self._bootstrapped_collections,
         )
-        rec_id, entity, tenant, data_json = self._db._split_payload(data)
-        await self._connection.execute(
-            f"""
-            INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-            VALUES ($1, $2, $3, $4::jsonb, NOW())
-            ON CONFLICT (id) DO UPDATE SET
-                entity     = EXCLUDED.entity,
-                tenant_id  = EXCLUDED.tenant_id,
-                data       = EXCLUDED.data,
-                updated_at = NOW()
-            """,
-            rec_id,
-            entity,
-            tenant,
-            data_json,
-        )
+        stmt, args = self._db._record_insert(collection, data)
+        await self._connection.execute(stmt, *args)
         return data
 
     @_serialized_transaction_operation
@@ -3050,7 +3010,7 @@ class PostgresTransaction(Transaction):
         conflict_target: str = "id",
     ) -> InsertIfAbsentResult:
         """Insert-if-absent within this transaction (same SQL as PostgresDB)."""
-        self._db._validate_insert_if_absent(data, conflict_target)
+        rec_id = self._db._validate_insert_if_absent(data, conflict_target)
         col = _safe_collection(collection)
         schema = _safe_collection(self._db.schema_name)
         await self._db._bootstrap_collection(
@@ -3058,19 +3018,8 @@ class PostgresTransaction(Transaction):
             connection=self._connection,
             pending=self._bootstrapped_collections,
         )
-        rec_id, entity, tenant, data_json = self._db._split_payload(data)
-        row = await self._connection.fetchrow(
-            f"""
-            INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-            VALUES ($1, $2, $3, $4::jsonb, NOW())
-            ON CONFLICT (id) DO NOTHING
-            RETURNING data
-            """,
-            rec_id,
-            entity,
-            tenant,
-            data_json,
-        )
+        stmt, args = self._db._record_insert(collection, data, if_absent=True)
+        row = await self._connection.fetchrow(stmt, *args)
         if row is not None:
             return InsertIfAbsentResult(
                 record=self._db._record_from_row(row), created=True
@@ -3374,22 +3323,8 @@ class PostgresTransaction(Transaction):
         if record_id is not None:
             doc["id"] = str(record_id)
 
-        rec_id, entity, tenant, data_json = self._db._split_payload(doc)
-        await self._connection.execute(
-            f"""
-            INSERT INTO {schema}.{col} (id, entity, tenant_id, data, updated_at)
-            VALUES ($1, $2, $3, $4::jsonb, NOW())
-            ON CONFLICT (id) DO UPDATE SET
-                entity     = EXCLUDED.entity,
-                tenant_id  = EXCLUDED.tenant_id,
-                data       = EXCLUDED.data,
-                updated_at = NOW()
-            """,
-            rec_id,
-            entity,
-            tenant,
-            data_json,
-        )
+        stmt, args = self._db._record_insert(collection, doc)
+        await self._connection.execute(stmt, *args)
         return doc
 
     async def commit(self) -> None:

@@ -38,7 +38,7 @@ async def list_projects(db, authorized_tenant_id):
         return await db.find("project", {})
 ```
 
-Derive `authorized_tenant_id` from the authenticated caller's verified membership. The example uses direct database reads with `cache_get_size=0` (the default). The optional read-through cache keys records by collection and ID. GraphContext entity and request caches also reuse IDs. Use direct uncached reads for operations that depend on the current RLS policy. Sharing these caches across scopes can return a record from an earlier scope.
+Derive `authorized_tenant_id` from the authenticated caller's verified membership. PostgreSQL reads bypass the database read-through cache, GraphContext entity cache and request identity map, including inside graph transactions. Each lookup therefore uses the current connection, role and tenant policy. Application-managed result caches remain the host’s responsibility.
 
 The tenant scope uses `contextvars`, so:
 
@@ -107,8 +107,9 @@ once all rows are tenant-tagged.
 
 ## Insertion behavior
 
-When `db.tenant(tid)` is active, `save()` writes the GUC's tenant_id into the
-row, so callers don't need to set `tenant_id` explicitly:
+When a record omits `tenant_id`, inserts, updates and bulk saves use the
+tenant setting on the connection that writes the row. A transaction handle
+uses its opening tenant for its entire lifetime. For example,
 
 ```python
 async with db.tenant("acme"):

@@ -511,14 +511,7 @@ class TestGraphContextErrorHandling:
 
     @pytest.fixture(autouse=True)
     def _installed_default_context(self):
-        """Install a default context for the whole class.
-
-        These tests construct bare ``GraphContext()`` instances and then call
-        ``create()``, which delegates to the entity classmethod and therefore
-        resolves ``get_default_context()`` rather than the context it was
-        invoked on. Without a default installed those calls raise
-        ``RuntimeError: Default GraphContext not initialized``.
-        """
+        """Provide the caller context used by bare-context creation."""
         with _temp_default_context():
             yield
 
@@ -553,18 +546,19 @@ class TestGraphContextErrorHandling:
         assert node.value == 42
 
     @pytest.mark.asyncio
-    async def test_context_operations_after_close(self):
-        """Test context operations after closing."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # The current implementation doesn't have initialize/close methods
-            # It automatically initializes the database when needed
-            context = GraphContext()
-
-            # Test that operations work normally
-            node = await context.create(ContextTestNode, name="test_node", value=42)
-            assert node is not None
-            assert node.name == "test_node"
-            assert node.value == 42
+    async def test_bare_context_creation_follows_current_store(self):
+        """A reusable unbound context follows each caller's selected database."""
+        unbound = GraphContext()
+        with _temp_default_context() as first:
+            first_node = await unbound.create(ContextTestNode, name="first")
+            with _temp_default_context() as second:
+                second_node = await unbound.create(ContextTestNode, name="second")
+                assert await first_node.get_context() is first
+                assert await second_node.get_context() is second
+                assert await first.database.get("node", first_node.id)
+                assert await second.database.get("node", second_node.id)
+                assert await first.database.get("node", second_node.id) is None
+                assert await second.database.get("node", first_node.id) is None
 
     @pytest.mark.asyncio
     async def test_context_database_connection_error(self):

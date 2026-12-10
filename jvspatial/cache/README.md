@@ -8,7 +8,7 @@ Cache backends: memory, Redis, layered. Plus a factory and the abstract base.
 
 ## Purpose
 
-`cache/` provides pluggable cache backends. The most common use is the read-through DB wrapper enabled via `create_database(cache_get_size=N)` — this package exposes the underlying backends and a factory so callers can build their own cache strategies.
+`cache/` provides pluggable cache backends. GraphContext uses this package to cache entities. Applications can also use the backends directly. The database read-through wrapper in `jvspatial/db/` maintains its own process-local record cache.
 
 ## Layout
 
@@ -35,8 +35,8 @@ cache/
 ## Invariants
 
 - Memory and layered L1 entries are process-local. Another worker can retain a cached value after a Redis update.
-- The DB read-through wrapper stores individual reads locally. Successful writes through that wrapper refresh or invalidate entries. Raw transaction writes can leave them stale.
-- The DB wrapper defaults to a 60-second TTL and skips cached reads in serverless mode. Entity caches have separate expiry and lifecycle rules. See [caching](../../docs/md/caching.md).
+- The DB read-through wrapper stores individual reads locally. Successful writes through that wrapper refresh or invalidate entries. Completing a transaction through the wrapper expires cached reads. Independent adapters can leave them stale.
+- The DB wrapper defaults to a 60-second TTL and bypasses cached reads in serverless mode and on PostgreSQL. Entity caches have separate expiry and lifecycle rules. See [caching](../../docs/md/caching.md).
 
 ## Modification patterns
 

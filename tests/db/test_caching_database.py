@@ -215,3 +215,80 @@ class TestPassThrough:
         assert len(results) == 2
         # Crucially, find() doesn't populate the cache.
         assert cached.cache_stats()["size"] == 0
+
+
+async def test_nested_cache_records_are_detached(jsondb):
+    db = CachingDatabase(jsondb)
+    saved = await db.save("node", {"id": "x", "context": {"values": [1]}})
+    saved["context"]["values"].append(2)
+    batch = await db.find_many("node", ["x"])
+    assert batch["x"]["context"]["values"] == [1]
+    batch["x"]["context"]["values"].append(3)
+    assert (await db.get("node", "x"))["context"]["values"] == [1]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_read_started_before_save_does_not_replace_new_value(jsondb, batch):
+    db = CachingDatabase(jsondb)
+    await jsondb.save("node", {"id": "x", "version": 1})
+    entered, resume = asyncio.Event(), asyncio.Event()
+    method = "find_many" if batch else "get"
+    fetch = getattr(jsondb, method)
+
+    async def delayed(*args):
+        result = await fetch(*args)
+        entered.set()
+        await resume.wait()
+        return result
+
+    with patch.object(jsondb, method, delayed):
+        read = asyncio.create_task(getattr(db, method)("node", ["x"] if batch else "x"))
+        await entered.wait()
+        await db.save("node", {"id": "x", "version": 2})
+        resume.set()
+        await read
+    assert (await db.get("node", "x"))["version"] == 2
+
+
+async def test_transaction_completion_expires_hits_and_misses(jsondb):
+    from unittest.mock import AsyncMock
+
+    db = CachingDatabase(jsondb)
+    handle = AsyncMock()
+    with patch.object(
+        jsondb, "begin_transaction", AsyncMock(return_value=handle), create=True
+    ):
+        txn = await db.begin_transaction()
+        await db.save("node", {"id": "x", "version": 1})
+        assert await db.get("node", "y") is None
+        await jsondb.save("node", {"id": "x", "version": 2})
+        await jsondb.save("node", {"id": "y"})
+        await txn.commit()
+    assert (await db.get("node", "x"))["version"] == 2
+    assert await db.get("node", "y") == {"id": "y"}
+
+
+@pytest.mark.parametrize("finish", ["commit_transaction", "rollback_transaction"])
+async def test_ambiguous_adapter_completion_expires_cache(jsondb, finish):
+    from unittest.mock import AsyncMock
+
+    db = CachingDatabase(jsondb)
+    await db.save("object", {"id": "x", "value": 1})
+    handle = object()
+    with (
+        patch.object(
+            jsondb, "begin_transaction", AsyncMock(return_value=handle), create=True
+        ),
+        patch.object(
+            jsondb,
+            finish,
+            AsyncMock(side_effect=RuntimeError("completion unknown")),
+            create=True,
+        ) as end,
+    ):
+        txn = await db.begin_transaction()
+        await jsondb.save("object", {"id": "x", "value": 2})
+        with pytest.raises(RuntimeError, match="completion unknown"):
+            await getattr(db, finish)(txn)
+        end.assert_awaited_once_with(handle)
+    assert (await db.get("object", "x"))["value"] == 2

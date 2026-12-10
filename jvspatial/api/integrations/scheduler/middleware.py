@@ -5,14 +5,17 @@ with FastAPI's lifecycle management, ensuring proper startup and shutdown
 of scheduled tasks.
 """
 
+from __future__ import annotations
+
 import logging
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-from .scheduler import SchedulerService
+if TYPE_CHECKING:
+    from .scheduler import SchedulerService
 
 
 class SchedulerMiddleware(BaseHTTPMiddleware):

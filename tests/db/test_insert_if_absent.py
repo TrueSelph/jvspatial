@@ -383,5 +383,72 @@ async def test_dynamodb_put_conditional_then_get_on_conflict():
         }
     )
     r2 = await DynamoDB.insert_if_absent(db, "object", {"id": "d.1", "v": 99})
+    assert client.get_item.await_args.kwargs["ConsistentRead"] is True
     assert r2.created is False
     assert r2.record["v"] == 1
+
+
+async def test_jsondb_independent_adapters_agree_on_first_insert(tmp_path, monkeypatch):
+    import threading
+
+    import jvspatial.db.jsondb as json_module
+
+    adapters = [JsonDB(base_path=str(tmp_path)) for _ in range(2)]
+    ready = threading.Barrier(2, timeout=5)
+    dumps = json_module._dumps
+
+    def serialize(record):
+        payload = dumps(record)
+        ready.wait()
+        return payload
+
+    monkeypatch.setattr(json_module, "_dumps", serialize)
+    results = await asyncio.gather(
+        *(
+            db.insert_if_absent("object", {"id": "record", "v": i})
+            for i, db in enumerate(adapters)
+        )
+    )
+    assert sum(r.created for r in results) == 1
+    assert (
+        results[0].record
+        == results[1].record
+        == await adapters[0].get("object", "record")
+    )
+
+
+def _jsondb_process_claim(base_path, candidate, barrier, outcomes):
+    db = JsonDB(base_path=base_path)
+    barrier.wait(timeout=30)
+    result = asyncio.run(db.insert_if_absent("node", {"id": "one", "value": candidate}))
+    outcomes.put((result.created, result.record["value"]))
+
+
+def test_jsondb_processes_share_one_conditional_winner(tmp_path):
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    outcomes = ctx.Queue()
+    workers = [
+        ctx.Process(
+            target=_jsondb_process_claim,
+            args=(str(tmp_path), candidate, barrier, outcomes),
+        )
+        for candidate in ("first", "second")
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=45)
+            assert worker.exitcode == 0
+        results = [outcomes.get(timeout=5) for _ in workers]
+        assert sum(created for created, _ in results) == 1
+        assert results[0][1] == results[1][1]
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+        outcomes.close()

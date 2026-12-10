@@ -386,3 +386,41 @@ async def test_strip_node_edges_migration(graph):
     apply = parser.parse_args(["migrate", "strip-node-edges", *target, "--apply"])
     assert await _run_strip_node_edges(apply) == 0
     assert "edges" not in await db.get("node", b.id)
+
+
+async def test_root_existing_reads_can_overlap(tmp_path, monkeypatch):
+    db = JsonDB(base_path=str(tmp_path))
+    ctx = GraphContext(database=db)
+    both_entered = asyncio.Event()
+    readers = 0
+    original_get = db.get
+
+    async def get(collection, record_id):
+        nonlocal readers
+        readers += 1
+        if readers == 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2)
+        return await original_get(collection, record_id)
+
+    async with scoped_default_context_async(ctx):
+        await Root.get()
+        monkeypatch.setattr(db, "get", get)
+        first, second = await asyncio.gather(Root.get(), Root.get())
+        assert first.id == second.id == "n.Root.root"
+
+
+async def test_root_concurrent_creator_uses_stored_winner(tmp_path, monkeypatch):
+    db = JsonDB(base_path=str(tmp_path))
+    ctx = GraphContext(database=db)
+    original_insert = db.insert_if_absent
+
+    async def insert(collection, candidate):
+        winner = dict(candidate, context={"first_writer": "retained"})
+        assert (await original_insert(collection, winner)).created
+        return await original_insert(collection, candidate)
+
+    monkeypatch.setattr(db, "insert_if_absent", insert)
+    async with scoped_default_context_async(ctx):
+        root = await Root.get()
+    assert (await db.get("node", root.id))["context"] == {"first_writer": "retained"}

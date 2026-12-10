@@ -343,3 +343,64 @@ class TestFastAPIIntegration:
 
         mock_app.add_middleware.assert_called_once()
         assert mock_app.on_event.call_count == 0
+
+
+@pytest.mark.skipif(not SCHEDULER_TESTS_ENABLED, reason="schedule extra unavailable")
+async def test_registration_interfaces_share_definitions_and_run_once_per_tick():
+    from jvspatial.api.integrations.scheduler import decorators, scheduler
+
+    calls = []
+    first = scheduler.SchedulerService()
+    second = scheduler.SchedulerService()
+    scheduler.clear_scheduled_registry()
+    try:
+
+        @scheduler.on_schedule("every minute")
+        def legacy():
+            calls.append("legacy")
+
+        @decorators.on_schedule("every minute", task_id="modern")
+        def modern():
+            calls.append("modern")
+
+        scheduler.register_scheduled_tasks(first)
+        await decorators.register_scheduled_tasks(first)
+        await decorators.register_scheduled_tasks(second)
+        assert set(decorators.get_scheduled_tasks()) == {"legacy", "modern"}
+        assert first._schedule is not second._schedule
+        assert len(first._schedule.jobs) == len(second._schedule.jobs) == 2
+        second.disable_task("modern")
+        first._schedule.run_all()
+        first._executor.shutdown(wait=True)
+        assert sorted(calls) == ["legacy", "modern"]
+        assert first.unregister_task("legacy")
+        assert len(first._schedule.jobs) == 1
+        assert len(second._schedule.jobs) == 2
+    finally:
+        first._executor.shutdown(wait=True)
+        second._executor.shutdown(wait=True)
+        scheduler.clear_scheduled_registry()
+
+
+@pytest.mark.skipif(not SCHEDULER_TESTS_ENABLED, reason="schedule extra unavailable")
+def test_scheduler_helper_serves_fastapi_requests(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from jvspatial.api.integrations.scheduler.scheduler import (
+        SchedulerService,
+        add_scheduler_to_app,
+    )
+
+    monkeypatch.setenv("SERVERLESS_MODE", "false")
+    app = FastAPI()
+    service = SchedulerService()
+
+    @app.get("/status")
+    async def status():
+        return {"running": service.is_running}
+
+    add_scheduler_to_app(app, service)
+    with TestClient(app) as client:
+        assert client.get("/status").json() == {"running": True}
+    assert not service.is_running

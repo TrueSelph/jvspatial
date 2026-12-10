@@ -1,10 +1,11 @@
 # jvspatial — Security Code Review
 
-## 2026-12-10 review of 0.2.10
+## 2026-12-10 review remediation
 
-PostgreSQL applies tenant policy to database statements. The entity cache and optional database read-through cache use keys that omit the active tenant. Use direct uncached reads for authorization-sensitive records while cache isolation is addressed. See [multi-tenant RLS](multi-tenant-rls.md).
-
-Refresh-token rotation reads the active predecessor and later revokes it in a separate save. A single-winner consumption operation and atomic successor issuance are still needed. Redis cache statistics can include credentials from the configured connection URL. Omit that field from diagnostics until it is redacted at source.
+- PostgreSQL reads bypass the entity, request-identity and database record caches. Every lookup reaches the adapter so policy and role changes take effect. See [multi-tenant RLS](multi-tenant-rls.md).
+- OAuth refresh grants must persist a unique successor for the predecessor before returning a token response. Revocation seals the same slot. Tests cover concurrent consumption, interrupted rotation and credentials persisted before the change. See [refresh storage](../../jvspatial/api/auth/oauth/refresh_store.py).
+- Multipart file handlers enforce the configured byte limit during reads. The storage factory applies the same limit to providers. Redis diagnostics omit credentials, paths and query parameters. See [file storage](file-storage-usage.md) and [caching](caching.md).
+- The graph viewer lockfile was refreshed. The dependency workflow now audits the UI dependency tree on UI changes and on the existing weekly schedule, and builds the embedded viewer. See the [security workflow](../../.github/workflows/security.yml).
 
 ## 2026-11-06 transaction ordering primitives
 

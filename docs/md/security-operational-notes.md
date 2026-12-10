@@ -2,6 +2,10 @@
 
 This page complements [environment-configuration.md](environment-configuration.md) with deployment-facing security behavior.
 
+## OAuth refresh-token rotation
+
+Each exchange conditionally inserts one successor at a storage key derived from the predecessor. That insert consumes the predecessor even if the issuer stops before updating its active flag. A repeated exchange fails and seals the surviving lineage. If a client loses the successful exchange response, it should start a new authorization flow. Keep predecessor records and revocation markers while their credentials can still be presented. All workers serving one issuer must use the same durable authentication database. Drain workers running the older rotation implementation before relying on single-use enforcement across the deployment.
+
 ## OAuth signing key custody
 
 Set `JVSPATIAL_OAUTH_KEY_ENCRYPTION_KEY` to a Fernet key from your secret manager before enabling OAuth in production. Generate one with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`. In `JVSPATIAL_ENVIRONMENT=production`, the keystore refuses to load or create a key without it. The keystore encrypts new private keys before persistence and rewraps a legacy plaintext key when it is first loaded. Back up the encryption key separately from the database, keep it identical across workers, and restrict both secret and database access. Missing or incorrect keys cause encrypted-key signing to fail closed. A database backup taken before the first rewrap still contains plaintext and must be protected or replaced. This is application-level encryption, not a managed KMS/HSM integration; key rotation requires an explicit re-encryption procedure before retiring the old key.

@@ -60,10 +60,15 @@ def create_default_cache() -> CacheBackend:
     Returns:
         Configured cache backend instance
     """
-    backend = env("JVSPATIAL_CACHE_BACKEND", default="memory").lower()
-    cache_size = env("JVSPATIAL_CACHE_SIZE", default=1000, parse=int) or 1000
-
+    backend = env("JVSPATIAL_CACHE_BACKEND", default="memory").strip().lower()
     if backend == "memory" and env("JVSPATIAL_REDIS_URL"):
         backend = "layered"
+    cache_size = env("JVSPATIAL_CACHE_SIZE", default=1000, parse=int)
+
+    if backend == "layered":
+        return create_cache(
+            backend,
+            l1_size=env("JVSPATIAL_L1_CACHE_SIZE", default=cache_size, parse=int),
+        )
 
     return create_cache(backend, cache_size)

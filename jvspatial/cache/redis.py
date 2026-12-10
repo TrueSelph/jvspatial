@@ -8,7 +8,9 @@ integrated connection pooling and cache invalidation strategies.
 import json
 import logging
 import pickle
+import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from jvspatial.env import env, parse_bool
 
@@ -57,6 +59,8 @@ class RedisCache(CacheBackend):
     - Set ``JVSPATIAL_REDIS_SERIALIZATION=pickle`` for prior behavior (not recommended if Redis
       may be written to by untrusted parties).
     """
+
+    stores_entity_records = True
 
     def __init__(
         self,
@@ -309,6 +313,26 @@ class RedisCache(CacheBackend):
             await self._stats.record_miss()
             return None
 
+    async def _get_for_promotion(self, key: str):
+        """Read a snapshot of the value and its safe remaining whole seconds."""
+        try:
+            client = await self._get_client()
+            redis_key = self._make_key(key)
+            pipe = client.pipeline(transaction=True)
+            pipe.get(redis_key)
+            pipe.pttl(redis_key)
+            started = time.monotonic()
+            data, ttl_ms = await pipe.execute()
+            if data is not None:
+                value = self._deserialize(data)
+                await self._stats.record_hit()
+                remaining = int(ttl_ms / 1000 - (time.monotonic() - started))
+                return value, max(0, remaining)
+        except Exception:
+            logger.warning("Redis read for promotion failed", exc_info=True)
+        await self._stats.record_miss()
+        return None, 0
+
     async def set(self, key: str, value: Any, ttl: Optional[int] = None) -> None:
         """Store value in Redis cache.
 
@@ -388,7 +412,16 @@ class RedisCache(CacheBackend):
         """
         stats = self._stats.to_dict()
         stats["backend"] = "redis"
-        stats["redis_url"] = self.redis_url
+        # A URL may contain credentials, certificate paths and query secrets.
+        try:
+            endpoint = urlsplit(self.redis_url)
+            host = endpoint.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
+            port = f":{endpoint.port}" if endpoint.port is not None else ""
+            stats["redis_url"] = f"{endpoint.scheme}://{host}{port}"
+        except ValueError:
+            stats["redis_url"] = None
         stats["prefix"] = self.prefix
         stats["serialization"] = self._serialization
         return stats
@@ -396,7 +429,8 @@ class RedisCache(CacheBackend):
     async def close(self) -> None:
         """Close Redis connection and cleanup resources."""
         if self._client:
-            await self._client.close()
+            close = getattr(self._client, "aclose", self._client.close)
+            await close()
             self._client = None
 
     async def ping(self) -> bool:

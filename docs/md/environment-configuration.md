@@ -57,16 +57,16 @@ Mongo connection string and database name are **`ServerConfig.database`** fields
 
 ### Performance & Caching Configuration
 
-The backend and size settings apply to the explicit `create_default_cache()` factory. A bare `GraphContext()` uses its own memory cache. See [caching](caching.md).
+GraphContext uses the environment-aware `create_default_cache()` factory unless the caller supplies a cache backend. See [caching](caching.md).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `JVSPATIAL_CACHE_BACKEND` | string | `memory` | `memory`, `redis`, or `layered` (case-insensitive). |
-| `JVSPATIAL_CACHE_SIZE` | integer | `1000` | Memory capacity selected by `create_default_cache()`. Zero falls back to 1,000. This factory also supplies the layered L1 size. |
-| `JVSPATIAL_L1_CACHE_SIZE` | integer | `500` | L1 size for a directly constructed `LayeredCache` when no explicit size is supplied. Do **not** use removed `JVSPATIAL_L1_SIZE`. |
+| `JVSPATIAL_CACHE_SIZE` | integer | `1000` | Memory capacity selected by `create_default_cache()`. Zero disables storage in memory. This also sets the default layered L1 size. |
+| `JVSPATIAL_L1_CACHE_SIZE` | integer | `500` | L1 capacity, including zero. Overrides `JVSPATIAL_CACHE_SIZE` in the default factory. A directly constructed `LayeredCache` defaults to 500. Do **not** use removed `JVSPATIAL_L1_SIZE`. |
 | `JVSPATIAL_REDIS_URL` | string | — | Redis URL for `redis` / `layered`. If backend is `memory` **and** this is set, `create_default_cache()` upgrades to **layered** (L1 memory + L2 Redis). |
 | `JVSPATIAL_REDIS_TTL` | integer | `3600` | Default TTL (seconds) for Redis entries. |
-| `JVSPATIAL_REDIS_SERIALIZATION` | string | `json` | `json` (default) writes JSON-safe cache values and avoids pickle RCE if Redis is ever writable by an attacker. `pickle` restores the legacy format. In `json` mode, existing pickle blobs are still read. Only JSON-serializable values can be stored when using `json`. |
+| `JVSPATIAL_REDIS_SERIALIZATION` | string | `json` | `json` (default) writes JSON-safe cache values and avoids pickle RCE if Redis is ever writable by an attacker. `pickle` restores the legacy format. In `json` mode, legacy pickle reads require explicit `JVSPATIAL_REDIS_ALLOW_LEGACY_PICKLE=true` on a trusted store. Only JSON-serializable values can be stored when using `json`. |
 | `JVSPATIAL_FAST_DESERIALIZE` | boolean | `false` | When `true`, `GraphContext` hydrates DB rows via `model_construct` (skips Pydantic validation on load). Migrations still run first. Default off — enable only when persisted shape is trusted. |
 
 See the [Caching Documentation](caching.md) for detailed information about cache backends and configuration.

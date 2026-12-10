@@ -131,6 +131,14 @@ class MongoDB(Database):
         self._cleanup_tasks: Set[asyncio.Future[Any]] = set()
         self.uri = uri
         self.db_name = db_name
+        # Credentials and authentication options may select a distinct principal.
+        # Keep those caches context-private and never derive keys from secrets.
+        if (
+            isinstance(uri, str)
+            and uri
+            and not any(marker in uri for marker in ("@", "?", "#"))
+        ):
+            self._entity_cache_identity = ("mongodb", uri, db_name)
         from jvspatial.env import env
 
         self.max_pool_size = (

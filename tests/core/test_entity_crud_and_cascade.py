@@ -1057,3 +1057,40 @@ class TestContextDeleteDelegation:
         # Verify edge is deleted (use temp_context.get() to ensure same context)
         edge_retrieved = await temp_context.get(TestEdge, edge_id)
         assert edge_retrieved is None
+
+
+@pytest.mark.parametrize("entity_type", [TestObject, TestEdge])
+async def test_entity_identity_filters_address_record_id(tmp_path, entity_type):
+    db = create_database("json", base_path=str(tmp_path))
+    ctx = GraphContext(db)
+    async with scoped_default_context_async(ctx):
+        fields = (
+            {"source": "n.Node.source", "target": "n.Node.target"}
+            if entity_type is TestEdge
+            else {}
+        )
+        saved = await entity_type.create(**fields)
+        collection = saved.get_collection_name()
+        record = await db.get(collection, saved.id)
+        record["context"]["id"] = "legacy-shadow"
+        await db.save(collection, record)
+        assert (await entity_type.find_one({"id": saved.id})).id == saved.id
+        assert await entity_type.count(id=saved.id) == 1
+        assert await entity_type.count({"context.id": "legacy-shadow"}) == 1
+
+
+async def test_explicit_context_create_targets_its_own_database(tmp_path):
+    class UppercaseRecord(TestObject):
+        @classmethod
+        async def create(cls, **kwargs):
+            kwargs["name"] = kwargs["name"].upper()
+            return await super().create(**kwargs)
+
+    ambient = GraphContext(create_database("json", base_path=str(tmp_path / "ambient")))
+    target = GraphContext(create_database("json", base_path=str(tmp_path / "target")))
+    async with scoped_default_context_async(ambient):
+        for cls, expected in [(TestObject, "sample"), (UppercaseRecord, "SAMPLE")]:
+            record = await target.create(cls, name="sample")
+            assert record.name == expected
+            assert await target.database.get("object", record.id)
+            assert await ambient.database.get("object", record.id) is None

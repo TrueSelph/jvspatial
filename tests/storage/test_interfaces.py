@@ -779,10 +779,42 @@ class TestS3FileStreamingOperations:
 
     @pytest.mark.asyncio
     @patch("jvspatial.storage.interfaces.s3.boto3")
+    async def test_latest_version_across_s3_pages(self, sdk):
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+
+        timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        def entry(key, month):
+            return {
+                "Key": f"asset/versions/{key}",
+                "LastModified": timestamp.replace(month=month),
+                "Size": 1,
+            }
+
+        listing = sdk.client.return_value.list_objects_v2
+        pages = [
+            {
+                "Contents": [entry("aa", 2), entry("ab", 2)],
+                "IsTruncated": True,
+                "NextContinuationToken": "next",
+            },
+            {"Contents": [entry("zz", 1)]},
+        ]
+        listing.side_effect = pages * 2
+        storage = S3FileInterface(bucket_name="test-bucket")
+        assert await storage.get_latest_version_id("asset") == "ab"
+        assert listing.call_args.kwargs["ContinuationToken"] == "next"
+        storage.get_version = AsyncMock(return_value=b"revision")
+        assert await storage.get_latest_version("asset") == b"revision"
+        storage.get_version.assert_awaited_once_with("asset", "ab")
+
+    @pytest.mark.asyncio
+    @patch("jvspatial.storage.interfaces.s3.boto3")
     async def test_serve_file_from_s3(self, mock_boto3, sample_files):
         """Test serving file from S3."""
         mock_body = MagicMock()
-        mock_body.read.return_value = sample_files["text"]
+        mock_body.read.side_effect = [sample_files["text"], b""]
 
         mock_client = MagicMock()
         mock_client.get_object.return_value = {"Body": mock_body}
@@ -1250,6 +1282,17 @@ class TestLocalFileVersioning:
 
         assert latest is not None
         assert latest["version_id"] == version2["version_id"]
+        assert (
+            await local_storage_with_versioning.get_latest_version_id("test.txt")
+            == version2["version_id"]
+        )
+        await local_storage_with_versioning.delete_version(
+            "test.txt", version2["version_id"]
+        )
+        assert (
+            await local_storage_with_versioning.get_latest_version_id("test.txt")
+            == version1["version_id"]
+        )
 
     @pytest.mark.asyncio
     async def test_delete_version(self, local_storage_with_versioning, sample_files):

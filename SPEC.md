@@ -80,7 +80,7 @@ class App(Node):
 
 ### 1.3 Root singleton
 
-`Root` is the canonical entry node for a graph. Its ID is fixed: `n.Root.root` (`jvspatial/core/entities/root.py`). Created via an async lock to guarantee single instantiation per database. All graph traversals can originate from `Root` by convention; not enforced.
+`Root` is the canonical entry node for a graph. Its ID is fixed: `n.Root.root` (`jvspatial/core/entities/root.py`). An established root is read directly. Built-in stores use insert-if-absent at the fixed ID to select one creator across workers. Custom stores without that capability coordinate first creation within the event loop. All graph traversals can originate from `Root` by convention; not enforced.
 
 ---
 
@@ -310,6 +310,10 @@ Callers branching on capabilities should test the flag, not the adapter class.
 
 For a file-backed SQLite database reused on a different event loop, the adapter closes the old `aiosqlite` connection and its worker thread before opening a connection on the new loop. An in-memory SQLite database retains its existing connection so its contents are not lost (`jvspatial/db/sqlite.py`).
 
+Built-in adapter errors raised as `jvspatial.db.database.DatabaseError` can
+also be caught as `jvspatial.exceptions.DatabaseError`. Provider libraries
+may additionally raise their own exception types.
+
 ### 4.3.1 Transaction read and cache contract
 
 `Transaction.lock_record(collection, record_id, shared=False)` locks and returns
@@ -417,11 +421,16 @@ No built-in migration framework. Adapters do not enforce schemas. Adding optiona
   uncertain IDs. Backend exceptions propagate; chunks are not atomic across
   collections. Entity `save()` overrides are not invoked by context operations.
   Transaction handles lacking bulk support keep their own per-record saves.
-  PostgreSQL bulk writes also populate configured physical vector columns.
+  PostgreSQL writes the JSONB payload and its configured physical vector
+  columns in the same row statement for both individual and bulk saves. Full
+  replacement clears a vector omitted or set to null. A failed vector conversion
+  cannot leave the JSONB replacement committed.
   Sources: `jvspatial/core/context.py:1815`,
   `jvspatial/db/postgres.py:1484`,
   `jvspatial/db/_cache.py:336`.
-- DynamoDB always checks remaining predicates across query/scan pages.
+- DynamoDB checks remaining predicates across query/scan pages, including
+  counts. A GSI count uses native COUNT only when the complete filter can
+  execute there.
   `scan_page(page_size=1..1000, cursor=)` is explicitly unordered, with a cursor
   bound to collection/query and native LastEvaluatedKey. Empty matched pages may
   still continue. Page size bounds evaluated items before filters. Batch reads
@@ -466,12 +475,16 @@ adapter override. This is separate from `JVSPATIAL_AUTO_CREATE_INDEXES`, which
 skips annotation-declared unique indexes as well as performance declarations.
 The policy does not govern host-issued migration SQL (`jvspatial/db/postgres.py`).
 
+For row-level security, a write with an omitted tenant takes the tenant from
+the executing connection. A transaction uses its opening scope. Explicit tenant
+values remain subject to the table policy. See [multi-tenant RLS](docs/md/multi-tenant-rls.md).
+
 #### Managed PostgreSQL index boundary
 
 `PostgresDB(index_creation="managed")` separates opening connections from
 persistent schema initialization. Model uniqueness is verified and cached; optional
 filter, keyset and vector declarations execute no index DDL. Vector column shape
-is verified; RLS and binding-projection installation require maintenance.
+is verified. RLS, binding-projection installation and deprecated-index removal require a maintenance adapter.
 `IndexSpec` carries canonical compiler definitions, query coverage and stable
 fingerprint names. Hosts own approved catalogs and provisioning. Compatibility
 default remains `auto`. Sources: [indexes](jvspatial/db/indexes.py#L1),
@@ -787,6 +800,13 @@ JWT tokens are blacklisted on logout, and the bound refresh token is deactivated
 
 When `JVSPATIAL_OAUTH_KEY_ENCRYPTION_KEY` is set to a valid Fernet key, `OAuthSigningKey.save()` encrypts private PEM before persistence. The signing keystore returns a plaintext copy for signing while the stored row remains encrypted; a legacy plaintext row is rewrapped on first load. An encrypted row fails closed when the key is absent or incorrect. In `JVSPATIAL_ENVIRONMENT=production`, the OAuth keystore refuses to load or create keys without the encryption key. `build_jwks()` publishes only public material. Hosts with production OAuth must provision the encryption key and preserve it across workers and restarts. Key rotation and backup recovery require an operator procedure; this contract does not provide KMS/HSM custody (`jvspatial/api/auth/oauth/{keys,models}.py`).
 
+OAuth refresh rotation uses one conditional successor insertion per
+predecessor. The persisted successor makes that predecessor ineligible for
+another rotation, even when the follow-up active-flag write is interrupted.
+Replay detection can revoke the token family. This also applies to
+predecessors issued before the change. Drain earlier issuer workers before relying on this guarantee across a deployment. See
+`jvspatial/api/auth/oauth/refresh_store.py`.
+
 ---
 
 ## 10. Configuration and Environment
@@ -869,6 +889,12 @@ Detection results are memoized via `lru_cache`; tests call `reset_serverless_mod
 | JsonDB orphan cleanup | Yes | Skipped |
 | Walker trail persistence | In-memory only | In-memory only (lost on cold start) |
 
+In a long-running server, the periodic scheduler maintains one timer per task
+ID per service. The legacy and current decorators share a definition registry.
+Registration replaces an existing timer with the same ID. In serverless mode
+the periodic scheduler skips its background thread.
+See [scheduling recurring jobs](docs/md/scheduler.md).
+
 ### 11.3 Deferred task dispatch
 
 `jvspatial/serverless/` — `dispatch_deferred_task(task_type, payload)` invokes a registered async handler out-of-band. On AWS, transport is Lambda async-invoke or EventBridge (configurable).
@@ -903,15 +929,28 @@ When LWA is detected, `Server` applies best-effort defaults for `AWS_LWA_PASS_TH
 - `storage/security/validator.py` — content-based MIME via `python-magic`. ~25 allowed types, 14 blocked types, 19 blocked extensions. Internal markers bypassed via metadata validation only (never user-supplied).
 - Local version IDs must be one filename component; version files and pointers must resolve inside the storage root (`jvspatial/storage/interfaces/local.py:192`).
 
-### 12.2 Upload contract
+### 12.2 Upload and download contract
 
-All uploads pass through `path_sanitizer` then `validator`. Failures raise `ValidationError` with `field_errors` populated. Successful uploads return a versioned descriptor.
+The mounted upload handler reads multipart file content in bounded chunks and
+returns HTTP 413 when the file exceeds `file_storage_max_size` bytes. The
+storage provider enforces the configured validation policy on save. Multipart
+parsing and any request-body limits at the server or reverse proxy precede
+this handler. A download opens its provider stream before committing the HTTP
+status. A missing object returns 404 and an empty file returns 200. See
+`jvspatial/api/integrations/storage/service.py`.
+
+Local and S3 interfaces expose `get_latest_version_id(path)` for the version
+identifier. The legacy `get_latest_version(path)` retains each provider's
+historical return type. See [file storage](docs/md/file-storage-usage.md).
 
 ### 12.3 S3 specifics
 
-- Multipart upload threshold: 8 MiB (chunks of 8 MiB).
-- Throttle retry on `ThrottlingException` with exponential backoff.
-- Credentials required if `file_storage_enabled=True` and backend is `s3`.
+The default multipart threshold is 8 MiB. The part size is the larger of 5 MiB
+and half the configured threshold. Transient throttling errors on supported
+operations are retried with backoff. An S3 bucket name is required. Explicit
+region and credential settings reach the provider. The SDK credential chain
+is available when explicit credentials are absent.
+See `jvspatial/storage/interfaces/s3.py`.
 
 ---
 
@@ -927,13 +966,22 @@ All uploads pass through `path_sanitizer` then `validator`. Failures raise `Vali
 | `redis` | Shared cache across workers/instances |
 | `layered` | Memory L1 + Redis L2; promotes hot keys to L1 |
 
+An explicitly bound context creates entities on its own store. Calling `create` on an unbound context uses the caller’s active context when one is installed.
+
+A default `GraphContext` resolves its cache through `create_default_cache()`.
+A zero entry capacity disables memory retention. PostgreSQL database and
+entity reads, including batch and request-identity lookups, reach the adapter
+so RLS evaluates current policy. Redis diagnostics omit credentials and query
+parameters. Layered promotion respects the remaining expiry of the L2 record.
+See `jvspatial/core/context.py` and `jvspatial/cache/layered.py`.
+
 ### 13.2 Wrapping pattern
 
 `jvspatial/db/_cache.py` provides a read-through wrapper for `Database`. Enabled per database via `cache_get_size` parameter in `create_database(...)`. A successful `save` refreshes the entry and a successful `delete` invalidates it.
 
 ### 13.3 TTL and invalidation
 
-The database read-through wrapper defaults to a 60-second TTL and caches locally. Zero selects LRU-only retention. The wrapper updates its own entries when writes pass through it. Raw transactions and writes through another adapter can leave cached reads stale. Entity caching has separate backend and expiry settings. See [caching](docs/md/caching.md).
+The database read-through wrapper defaults to a 60-second TTL and caches locally. Zero selects LRU-only retention. The wrapper isolates nested record data from caller mutations, guards in-flight cache fills against intervening writes and invalidates its cache when a transaction opened through it completes. Writes through an independent adapter can leave local cached reads stale until expiry or explicit invalidation. Entity caching has separate backend and expiry settings. See [caching](docs/md/caching.md).
 
 ---
 

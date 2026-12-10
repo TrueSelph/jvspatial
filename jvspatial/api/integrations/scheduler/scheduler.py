@@ -9,8 +9,8 @@ import asyncio
 import inspect
 import logging
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
+import warnings
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
@@ -21,6 +21,7 @@ from jvspatial.core.context import GraphContext
 from jvspatial.core.entities import Walker
 from jvspatial.runtime.serverless import is_serverless_mode
 
+from . import decorators, middleware
 from .models import (
     ExecutionRecord,
     ScheduledTask,
@@ -30,6 +31,12 @@ from .models import (
 
 # Availability flag for the schedule package
 SCHEDULE_AVAILABLE = True
+
+# Keep the original module-level imports working with the shared registry.
+clear_scheduled_registry = decorators.clear_scheduled_registry
+get_default_scheduler = decorators.get_default_scheduler
+set_default_scheduler = decorators.set_default_scheduler
+is_scheduled = decorators.is_scheduled
 
 
 class SchedulerService:
@@ -73,11 +80,14 @@ class SchedulerService:
 
         # Task management
         self._tasks: Dict[str, ScheduledTask] = {}
-        self._running_tasks: Dict[str, Any] = {}
+        self._running_tasks: Dict[Future, str] = {}
+        self._running_lock = threading.RLock()
         self._task_execution_count = 0
 
         # Schedule instance
-        self._schedule = schedule
+        self._schedule = schedule.Scheduler()
+        self._jobs: Dict[str, schedule.Job] = {}
+        self._schedule_lock = threading.Lock()
 
         # Statistics
         self.start_time: Optional[datetime] = None
@@ -124,7 +134,8 @@ class SchedulerService:
         if interval is None:
             interval = self.config.interval
 
-        self._event = threading.Event()
+        stop_event = threading.Event()
+        self._event = stop_event
         self.start_time = datetime.now(timezone.utc)
 
         class SchedulerThread(threading.Thread):
@@ -134,17 +145,13 @@ class SchedulerService:
 
             def run(self) -> None:
                 scheduler_service = self.scheduler_service
-                while (
-                    scheduler_service._event and not scheduler_service._event.is_set()
-                ):
+                while not stop_event.is_set():
                     try:
-                        scheduler_service._schedule.run_pending()
-                        time.sleep(interval or 1.0)
-                    except Exception as e:
-                        scheduler_service.logger.error(
-                            f"Error in scheduler thread: {e}"
-                        )
-                        time.sleep(interval or 1.0)  # Continue running despite errors
+                        with scheduler_service._schedule_lock:
+                            scheduler_service._schedule.run_pending()
+                    except Exception:
+                        scheduler_service.logger.exception("Error in scheduler thread")
+                    stop_event.wait(interval or 1.0)
 
         self._thread = SchedulerThread(self)
         self._thread.start()
@@ -165,12 +172,10 @@ class SchedulerService:
                 self._thread.join(timeout=5.0)  # Wait up to 5 seconds
 
             # Cancel any running tasks
-            for task_id, future in list(self._running_tasks.items()):
-                if not future.done():
+            with self._running_lock:
+                for future in list(self._running_tasks):
                     future.cancel()
-                    self.logger.info(f"Cancelled running task: {task_id}")
 
-            self._running_tasks.clear()
             self.logger.info("Scheduler stopped")
 
     async def register_task(self, task: ScheduledTask) -> None:
@@ -179,52 +184,30 @@ class SchedulerService:
         Args:
             task: ScheduledTask object to register
         """
-        # Store the task
-        self._tasks[task.task_id] = task
+        self._register_task(task)
 
-        # Create schedule job based on task configuration
-        job = self._create_schedule_job_from_task(task)
-
-        if job:
-            self.logger.info(
-                f"Registered scheduled task: {task.task_id} ({task.schedule.schedule_spec})"
-            )
-        else:
-            self.logger.error(
-                f"Failed to register task: {task.task_id} - "
-                f"invalid schedule: {task.schedule.schedule_spec}"
-            )
+    def _register_task(self, task: ScheduledTask) -> None:
+        with self._schedule_lock:
+            job = self._create_schedule_job_from_task(task)
+            if job is None:
+                raise ValueError(
+                    f"Invalid schedule for {task.task_id}: {task.schedule.schedule_spec}"
+                )
+            old_job = self._jobs.get(task.task_id)
+            if old_job is not None:
+                self._schedule.cancel_job(old_job)
+            self._tasks[task.task_id] = task
+            self._jobs[task.task_id] = job
 
     def unregister_task(self, task_id: str) -> bool:
-        """Unregister a scheduled task.
-
-        Args:
-            task_id: Task identifier to remove
-
-        Returns:
-            True if task was removed, False if not found
-        """
-        # Check if task exists
-        if task_id not in self._tasks:
-            return False
-
-        # Remove from tasks dict
-        del self._tasks[task_id]
-
-        # Remove from schedule - this is tricky with the schedule library
-        # We need to remove jobs that match our task
-        jobs_to_remove = []
-        for job in self._schedule.jobs:
-            if hasattr(job.job_func, "__name__") and job.job_func.__name__.endswith(
-                f"_wrapper_{task_id}"
-            ):
-                jobs_to_remove.append(job)
-
-        for job in jobs_to_remove:
+        """Remove the task and its timer from this scheduler."""
+        with self._schedule_lock:
+            job = self._jobs.pop(task_id, None)
+            if job is None:
+                return False
             self._schedule.cancel_job(job)
-
-        self.logger.info(f"Unregistered scheduled task: {task_id}")
-        return True
+            del self._tasks[task_id]
+            return True
 
     def list_tasks(self) -> List[ScheduledTask]:
         """Get list of all registered tasks.
@@ -287,20 +270,12 @@ class SchedulerService:
             Created schedule job or None if invalid
         """
         try:
-            # Create wrapper function based on task type
-            if task.task_type in ["function", "async_function"]:
-                # func variable was unused, removing assignment
-                pass
-            elif task.task_type in ["walker", "async_walker"]:
-                # For walkers, we create a function that executes the walker
-                def walker_func():
-                    # This would be the walker execution logic
-                    # For now, we'll log it
-                    self.logger.info(f"Executing walker: {task.walker_name}")
-
-                # func variable was unused, removing assignment
-                pass
-            else:
+            if task.task_type not in (
+                "function",
+                "async_function",
+                "walker",
+                "async_walker",
+            ):
                 self.logger.error(f"Unknown task type: {task.task_type}")
                 return None
 
@@ -318,37 +293,6 @@ class SchedulerService:
 
         except Exception as e:
             self.logger.error(f"Error creating schedule job for {task.task_id}: {e}")
-            return None
-
-    def _create_schedule_job(
-        self, schedule_spec: str, task_id: str, func: Callable, **kwargs: Any
-    ) -> Optional[schedule.Job]:
-        """Create a schedule job from specification.
-
-        Args:
-            schedule_spec: Schedule specification string
-            task_id: Task identifier
-            func: Function to execute
-            **kwargs: Additional configuration
-
-        Returns:
-            Created schedule job or None if invalid spec
-        """
-        try:
-            # Create wrapper function that handles execution
-            def task_wrapper():
-                self._execute_task(task_id, func, **kwargs)
-
-            # Set a unique name for the wrapper to help with job removal
-            task_wrapper.__name__ = f"task_wrapper_{task_id}"
-
-            # Parse the schedule specification
-            job = self._parse_schedule_spec(schedule_spec, task_wrapper)
-
-            return job
-
-        except Exception as e:
-            self.logger.error(f"Error creating schedule job for {task_id}: {e}")
             return None
 
     def _parse_schedule_spec(self, spec: str, func: Callable) -> Optional[schedule.Job]:
@@ -486,79 +430,36 @@ class SchedulerService:
         if not task.enabled:
             return
 
-        # Check if task is already running (basic concurrency control)
-        if task.task_id in self._running_tasks:
-            max_concurrent = task.schedule.max_concurrent
-            if max_concurrent <= 1:
-                self.logger.warning(
-                    f"Task {task.task_id} is already running, skipping execution"
-                )
-                return
-
-        # Create execution record
-        execution_record = ExecutionRecord(task_id=task.task_id)
         timeout = task.schedule.timeout_seconds or self.config.task_timeout
-
         try:
-            # Submit task to thread pool
-            future = self._executor.submit(
-                self._run_task_with_timeout,
-                task.function_ref or (lambda: None),
-                task.task_id,
-                timeout,
+            with self._running_lock:
+                active = sum(
+                    value == task.task_id for value in self._running_tasks.values()
+                )
+                if active >= task.schedule.max_concurrent:
+                    return
+                future = self._executor.submit(
+                    self._run_task_with_timeout,
+                    task.function_ref or (lambda: None),
+                    task.task_id,
+                    timeout,
+                )
+                self._running_tasks[future] = task.task_id
+                future.add_done_callback(self._discard_future)
+        except RuntimeError as exc:
+            self.logger.error("Failed to submit task %s: %s", task.task_id, exc)
+            self._update_execution_stats(
+                ExecutionRecord(
+                    task_id=task.task_id,
+                    success=False,
+                    error_message=str(exc),
+                    completed_at=datetime.now(timezone.utc),
+                )
             )
-            self._running_tasks[task.task_id] = future
 
-            self.logger.debug(f"Started execution of task: {task.task_id}")
-
-        except Exception as e:
-            self.logger.error(f"Failed to submit task {task.task_id}: {e}")
-            execution_record.success = False
-            execution_record.error_message = str(e)
-            execution_record.completed_at = datetime.now(timezone.utc)
-            self._update_execution_stats(execution_record)
-
-    def _execute_task(self, task_id: str, func: Callable, **kwargs: Any) -> None:
-        """Execute a scheduled task.
-
-        Args:
-            task_id: Task identifier
-            func: Function to execute
-            **kwargs: Task configuration
-        """
-        # Try to find task in registered tasks first
-        task = self._tasks.get(task_id)
-        if task:
-            self._execute_task_from_object(task)
-            return
-
-        # Direct execution for tasks not in the registered system
-        # Check if task is already running
-        if task_id in self._running_tasks:
-            self.logger.warning(
-                f"Task {task_id} is already running, skipping execution"
-            )
-            return
-
-        # Create execution record
-        execution_record = ExecutionRecord(task_id=task_id)
-        timeout = kwargs.get("timeout", self.config.task_timeout)
-
-        try:
-            # Submit task to thread pool
-            future = self._executor.submit(
-                self._run_task_with_timeout, func, task_id, timeout
-            )
-            self._running_tasks[task_id] = future
-
-            self.logger.debug(f"Started execution of task: {task_id}")
-
-        except Exception as e:
-            self.logger.error(f"Failed to submit task {task_id}: {e}")
-            execution_record.success = False
-            execution_record.error_message = str(e)
-            execution_record.completed_at = datetime.now(timezone.utc)
-            self._update_execution_stats(execution_record)
+    def _discard_future(self, future: Future) -> None:
+        with self._running_lock:
+            self._running_tasks.pop(future, None)
 
     def _run_task_with_timeout(
         self, func: Callable, task_id: str, timeout: int
@@ -607,9 +508,6 @@ class SchedulerService:
                 execution_record.duration_seconds = duration.total_seconds()
 
             self._update_execution_stats(execution_record)
-
-            # Remove from running tasks
-            self._running_tasks.pop(task_id, None)
 
     def _run_async_task(self, func: Callable, timeout: int) -> Any:
         """Run an async function.
@@ -720,7 +618,7 @@ class SchedulerService:
                 "function_name": getattr(
                     task.function_ref, "__name__", task.walker_name or "unknown"
                 ),
-                "is_running": task_id in self._running_tasks,
+                "is_running": task_id in self._running_tasks.copy().values(),
                 "timeout": task.schedule.timeout_seconds or self.config.task_timeout,
                 "timezone": "UTC",  # Default timezone from config
             }
@@ -733,136 +631,57 @@ class SchedulerService:
 # Decorator and Registry Functions
 # ============================================================================
 
-# Global registry for scheduled tasks
-_scheduled_tasks: Dict[str, Dict[str, Any]] = {}
-
 
 def on_schedule(
     schedule_spec: str, task_id: Optional[str] = None, description: Optional[str] = None
 ):
-    """Decorator to mark functions as scheduled tasks.
-
-    Args:
-        schedule_spec: Schedule specification (e.g., "every 10 seconds")
-        task_id: Optional task ID (defaults to function name)
-        description: Optional task description
-    """
+    """Register a definition using the legacy function-name ID default."""
 
     def decorator(func: Callable) -> Callable:
         task_id_final = task_id or func.__name__
-
-        # Store task metadata
-        _scheduled_tasks[task_id_final] = {
-            "function": func,
-            "schedule": schedule_spec,
-            "description": description or f"Scheduled task: {func.__name__}",
-            "task_id": task_id_final,
-        }
-
-        # Mark function as scheduled
-        func._is_scheduled = True  # type: ignore[attr-defined]
-        func._schedule_info = {  # type: ignore[attr-defined]
+        decorated = decorators.on_schedule(
+            schedule_spec,
+            task_id=task_id_final,
+            timeout_seconds=30,
+            description=description or f"Scheduled task: {func.__name__}",
+        )(func)
+        decorated._schedule_info = {  # type: ignore[attr-defined]
             "schedule": schedule_spec,
             "description": description,
             "task_id": task_id_final,
         }
-
-        return func
+        return decorated
 
     return decorator
 
 
-def is_scheduled(func: Callable) -> bool:
-    """Check if a function is marked as scheduled.
-
-    Args:
-        func: Function to check
-
-    Returns:
-        True if function is scheduled
-    """
-    return hasattr(func, "_is_scheduled") and func._is_scheduled
-
-
 def get_schedule_info(func: Callable) -> Optional[Dict[str, Any]]:
-    """Get schedule information for a function.
-
-    Args:
-        func: Function to get info for
-
-    Returns:
-        Schedule info dict or None
-    """
-    return getattr(func, "_schedule_info", None)
+    """Return the scheduling metadata for either decorator import."""
+    return getattr(func, "_schedule_info", None) or decorators.get_schedule_info(func)
 
 
 def get_scheduled_tasks() -> Dict[str, Dict[str, Any]]:
-    """Get all registered scheduled tasks.
-
-    Returns:
-        Dictionary of task_id -> task_info
-    """
-    return _scheduled_tasks.copy()
-
-
-def clear_scheduled_registry() -> None:
-    """Clear the scheduled tasks registry."""
-    _scheduled_tasks.clear()  # noqa: F823
+    """Return the legacy flat representation of all shared definitions."""
+    return {
+        task_id: {
+            "function": info["function"],
+            "schedule": info["task"].schedule.schedule_spec,
+            "description": info["task"].description,
+            "task_id": task_id,
+        }
+        for task_id, info in decorators.get_scheduled_tasks().items()
+    }
 
 
 def register_scheduled_tasks(scheduler_service: SchedulerService) -> None:
-    """Register all decorated tasks with a scheduler service.
-
-    Args:
-        scheduler_service: SchedulerService instance
-    """
-    for task_id, task_info in _scheduled_tasks.items():
-        from .models import ScheduleConfig
-
-        schedule_config = ScheduleConfig(
-            schedule_spec=task_info["schedule"],
-            timeout_seconds=30,  # Default timeout
-            max_concurrent=1,
-            retry_count=0,
-        )
-
-        task = ScheduledTask(
-            task_id=task_id,
-            task_type="function",
-            schedule=schedule_config,
-            function_ref=task_info["function"],
-            enabled=True,
-            description=task_info["description"],
-        )
-
-        # Register with scheduler (this should be sync)
-        scheduler_service._tasks[task_id] = task
-
-
-# ============================================================================
-# Default Scheduler Management
-# ============================================================================
-
-_default_scheduler: Optional[SchedulerService] = None
-
-
-def get_default_scheduler() -> Optional[SchedulerService]:
-    """Get the default scheduler instance.
-
-    Returns:
-        Default SchedulerService or None
-    """
-    return _default_scheduler
-
-
-def set_default_scheduler(scheduler: SchedulerService) -> None:
-    """Set the default scheduler instance.
-
-    Args:
-        scheduler: SchedulerService instance
-    """
-    global _default_scheduler
-    _default_scheduler = scheduler
+    """Install timers using the synchronous compatibility interface."""
+    warnings.warn(
+        "Use await scheduler.decorators.register_scheduled_tasks(service)",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    for info in decorators.get_scheduled_tasks().values():
+        scheduler_service._register_task(info["task"].model_copy(deep=True))
 
 
 # ============================================================================
@@ -870,18 +689,7 @@ def set_default_scheduler(scheduler: SchedulerService) -> None:
 # ============================================================================
 
 
-class SchedulerMiddleware:
-    """Middleware for integrating scheduler with FastAPI."""
-
-    def __init__(self, app, scheduler_service: SchedulerService):
-        """Initialize middleware.
-
-        Args:
-            app: FastAPI app instance
-            scheduler_service: SchedulerService instance
-        """
-        self.app = app
-        self.scheduler_service = scheduler_service
+SchedulerMiddleware = middleware.SchedulerMiddleware
 
 
 class SchedulerLifecycleManager:
